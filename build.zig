@@ -78,6 +78,16 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
     });
     _ = addEncodings(b, slh_mod);
+    // The stack an ML-DSA-87 private key takes to read, held to a bound in
+    // the same ReleaseSafe build, since the bound is for that mode.
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/stack.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "std_crypto_ext", .module = slh_mod }},
+        }),
+    })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/slh_dsa.zig"),

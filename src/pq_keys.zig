@@ -277,33 +277,33 @@ fn MlDsaKeys(comptime M: type, comptime arc: u8) type {
         .PublicKey = M.PublicKey,
         .KeyPair = M.KeyPair,
         .fromSeed = struct {
-            fn f(seed: [M.seed_length]u8) M.KeyPair {
+            fn f(seed: *const [M.seed_length]u8, out: *M.KeyPair) void {
                 // Fails for no seed: ML-DSA's key generation has no rejection.
-                return M.KeyPair.generateDeterministic(seed) catch unreachable;
+                out.* = M.KeyPair.generateDeterministic(seed.*) catch unreachable;
             }
         }.f,
         .fromExpanded = struct {
-            fn f(bytes: *const [M.SecretKey.encoded_length]u8) ParseError!M.KeyPair {
-                const sk = M.SecretKey.fromBytes(bytes.*) catch return error.InvalidKey;
-                const kp = M.KeyPair.fromSecretKey(sk) catch return error.InvalidKey;
+            fn f(bytes: *const [M.SecretKey.encoded_length]u8, out: *M.KeyPair) ParseError!void {
+                out.* = M.KeyPair.fromSecretKey(M.SecretKey.fromBytes(bytes.*) catch return error.InvalidKey) catch
+                    return error.InvalidKey;
                 // `fromSecretKey` recomputes t1 from s1 and s2 but copies tr
                 // from the secret key unchecked, so check it: tr is the hash
                 // of the public key, and here the public key is the one the
                 // secret vectors imply.
-                var tr: [kp.public_key.tr.len]u8 = undefined;
-                sha3.Shake256.hash(&kp.public_key.toBytes(), &tr, .{});
-                if (!crypto.timing_safe.eql([tr.len]u8, tr, sk.tr)) return error.InconsistentKey;
+                var tr: [out.public_key.tr.len]u8 = undefined;
+                sha3.Shake256.hash(&out.public_key.toBytes(), &tr, .{});
+                if (!crypto.timing_safe.eql([tr.len]u8, tr, out.secret_key.tr)) return error.InconsistentKey;
                 // And a signature it makes has to verify, which is as near as
-                // `std`'s public API comes to checking t0.
+                // `std`'s public API comes to checking t0. Through `signer`
+                // and `verifier`, which take the key by pointer, rather than
+                // `sign`, which copies the whole key pair.
                 const msg = "pq_keys pairwise consistency test";
-                const sig = kp.sign(msg, null) catch return error.InvalidKey;
-                sig.verify(msg, kp.public_key) catch return error.InconsistentKey;
-                return kp;
-            }
-        }.f,
-        .publicKeyOf = struct {
-            fn f(kp: M.KeyPair) M.PublicKey {
-                return kp.public_key;
+                var signer = out.signer(null) catch return error.InvalidKey;
+                signer.update(msg);
+                const sig = signer.finalize();
+                var verifier = sig.verifier(out.public_key) catch return error.InconsistentKey;
+                verifier.update(msg);
+                verifier.verify() catch return error.InconsistentKey;
             }
         }.f,
         .publicKeyFromBytes = struct {
@@ -323,20 +323,22 @@ fn MlKemKeys(comptime K: type, comptime arc: u8) type {
         .PublicKey = K.PublicKey,
         .KeyPair = K.KeyPair,
         .fromSeed = struct {
-            fn f(seed: [K.seed_length]u8) K.KeyPair {
-                return K.KeyPair.generateDeterministic(seed) catch unreachable;
+            fn f(seed: *const [K.seed_length]u8, out: *K.KeyPair) void {
+                out.* = K.KeyPair.generateDeterministic(seed.*) catch unreachable;
             }
         }.f,
         .fromExpanded = struct {
-            fn f(bytes: *const [K.SecretKey.encoded_length]u8) ParseError!K.KeyPair {
-                const sk = K.SecretKey.fromBytes(bytes) catch return error.InvalidKey;
+            fn f(bytes: *const [K.SecretKey.encoded_length]u8, out: *K.KeyPair) ParseError!void {
+                out.secret_key = K.SecretKey.fromBytes(bytes) catch return error.InvalidKey;
+                const sk = &out.secret_key;
                 // The decapsulation key carries its encapsulation key and that
                 // key's hash; FIPS 203's input check is that the two agree.
                 // FIPS 203 lays it out as dk_PKE ‖ ek ‖ H(ek) ‖ z, with the
                 // hash and z 32 bytes each.
                 const ek_end = K.SecretKey.encoded_length - 64;
                 const ek = bytes[ek_end - K.PublicKey.encoded_length .. ek_end];
-                const pk = K.PublicKey.fromBytes(ek) catch return error.InvalidKey;
+                out.public_key = K.PublicKey.fromBytes(ek) catch return error.InvalidKey;
+                const pk = &out.public_key;
                 if (!crypto.timing_safe.eql([pk.hpk.len]u8, pk.hpk, sk.hpk)) return error.InconsistentKey;
                 // And the pairwise test: a secret encapsulated to the public
                 // half comes back out of the private half.
@@ -344,12 +346,6 @@ fn MlKemKeys(comptime K: type, comptime arc: u8) type {
                 const e = pk.encapsDeterministic(&coins);
                 const ss = sk.decaps(&e.ciphertext) catch return error.InconsistentKey;
                 if (!crypto.timing_safe.eql([ss.len]u8, ss, e.shared_secret)) return error.InconsistentKey;
-                return .{ .secret_key = sk, .public_key = pk };
-            }
-        }.f,
-        .publicKeyOf = struct {
-            fn f(kp: K.KeyPair) K.PublicKey {
-                return kp.public_key;
             }
         }.f,
         .publicKeyFromBytes = struct {
@@ -415,37 +411,73 @@ fn Keys(comptime s: anytype) type {
             key_pair: KeyPair,
         };
 
+        // A `PrivateKey` is large -- 173 KB for ML-DSA-87, most of it the
+        // matrix `std` caches in both halves of the key pair -- so every
+        // function that makes one has an `Into` form that builds it in place
+        // through a pointer, and the form that returns it by value is a
+        // wrapper around that. The `Into` forms are the ones to use where
+        // stack is short: in a Debug build each by-value return can cost
+        // another copy.
+
         /// A new key, with the seed kept so that it can be stored.
         pub fn generate(io: Io) PrivateKey {
+            var key: PrivateKey = undefined;
+            generateInto(io, &key);
+            return key;
+        }
+
+        pub fn generateInto(io: Io, out: *PrivateKey) void {
             var seed: Seed = undefined;
             io.random(&seed);
-            return fromSeed(seed);
+            defer crypto.secureZero(u8, &seed);
+            fromSeedInto(&seed, out);
         }
 
         pub fn fromSeed(seed: Seed) PrivateKey {
-            return .{ .seed = seed, .key_pair = s.fromSeed(seed) };
+            var key: PrivateKey = undefined;
+            fromSeedInto(&seed, &key);
+            return key;
+        }
+
+        pub fn fromSeedInto(seed: *const Seed, out: *PrivateKey) void {
+            out.seed = seed.*;
+            s.fromSeed(seed, &out.key_pair);
         }
 
         // -- reading -----------------------------------------------------
 
         /// A private key from PKCS#8 DER, in any of its three forms.
         pub fn privateKeyFromDer(bytes: []const u8) ParseError!PrivateKey {
-            const info = try parseOneAsymmetricKey(bytes, &oid);
-            const key = try fromChoice(info.private_key);
-            if (info.public_key) |pk_bytes| {
-                if (pk_bytes.len != public_length) return error.InvalidKey;
-                const given = try s.publicKeyFromBytes(pk_bytes[0..public_length]);
-                const ours = s.publicKeyOf(key.key_pair);
-                if (!std.mem.eql(u8, &given.toBytes(), &ours.toBytes())) return error.InconsistentKey;
-            }
+            var key: PrivateKey = undefined;
+            try privateKeyFromDerInto(bytes, &key);
             return key;
+        }
+
+        /// `privateKeyFromDer`, building the key in `out`. On an error
+        /// `out` holds nothing usable, and may hold some private key
+        /// material.
+        pub fn privateKeyFromDerInto(bytes: []const u8, out: *PrivateKey) ParseError!void {
+            const info = try parseOneAsymmetricKey(bytes, &oid);
+            try fromChoice(info.private_key, out);
+            if (info.public_key) |pk_bytes| {
+                // Compared as bytes, rather than by decoding a second public
+                // key beside the one the key pair already holds.
+                if (pk_bytes.len != public_length) return error.InvalidKey;
+                if (!std.mem.eql(u8, pk_bytes, &out.key_pair.public_key.toBytes())) return error.InconsistentKey;
+            }
         }
 
         /// A private key from PEM text. `der_buf` receives the DER and
         /// holds private key material on return; it is worth wiping.
         /// `max_private_key_der_length` is always enough.
         pub fn privateKeyFromPem(der_buf: []u8, text: []const u8) PemError!PrivateKey {
-            return privateKeyFromDer(try pem.decode(der_buf, text, &.{private_label}));
+            var key: PrivateKey = undefined;
+            try privateKeyFromPemInto(der_buf, text, &key);
+            return key;
+        }
+
+        pub fn privateKeyFromPemInto(der_buf: []u8, text: []const u8, out: *PrivateKey) PemError!void {
+            return privateKeyFromDerInto(try pem.decode(der_buf, text, &.{private_label}), out);
         }
 
         /// A public key from SubjectPublicKeyInfo DER.
@@ -461,20 +493,21 @@ fn Keys(comptime s: anytype) type {
 
         /// The private key CHOICE, told apart by its tag: `[0]` for the
         /// seed, OCTET STRING for the expanded key, SEQUENCE for both.
-        fn fromChoice(bytes: []const u8) ParseError!PrivateKey {
+        fn fromChoice(bytes: []const u8, out: *PrivateKey) ParseError!void {
             var r: der.Reader = .init(bytes);
             switch (r.peek() orelse return error.MalformedDer) {
                 der.tag.contextPrimitive(0) => {
                     const seed = try r.take(der.tag.contextPrimitive(0));
                     try r.finish();
                     if (seed.len != seed_length) return error.InvalidKey;
-                    return fromSeed(seed[0..seed_length].*);
+                    fromSeedInto(seed[0..seed_length], out);
                 },
                 der.tag.octet_string => {
                     const expanded = try r.take(der.tag.octet_string);
                     try r.finish();
                     if (expanded.len != expanded_length) return error.InvalidKey;
-                    return .{ .seed = null, .key_pair = try s.fromExpanded(expanded[0..expanded_length]) };
+                    out.seed = null;
+                    try s.fromExpanded(expanded[0..expanded_length], &out.key_pair);
                 },
                 der.tag.sequence => {
                     var both = try r.takeSequence();
@@ -483,14 +516,13 @@ fn Keys(comptime s: anytype) type {
                     const expanded = try both.take(der.tag.octet_string);
                     try both.finish();
                     if (seed.len != seed_length or expanded.len != expanded_length) return error.InvalidKey;
-                    const key = fromSeed(seed[0..seed_length].*);
+                    fromSeedInto(seed[0..seed_length], out);
                     // The seed is the key; the expanded form beside it has to
                     // be exactly what the seed generates.
-                    const regenerated = key.key_pair.secret_key.toBytes();
+                    const regenerated = out.key_pair.secret_key.toBytes();
                     if (!crypto.timing_safe.eql([expanded_length]u8, regenerated, expanded[0..expanded_length].*)) {
                         return error.InconsistentKey;
                     }
-                    return key;
                 },
                 else => return error.MalformedDer,
             }
