@@ -358,6 +358,37 @@ fn leakyOp(input: *const Input) u64 {
     return end - start;
 }
 
+// -- SLH-DSA ----------------------------------------------------------------
+//
+// The places SK.seed is used, with everything else held still: PK.seed is
+// fixed, and each operation's path through the hypertree is fixed, so the
+// only difference between the classes is the secret seed. Signing as a
+// whole is not measured, because its path is not fixed: which WOTS+ chains
+// run how far is chosen by a digest that depends on the key, and a fixed key
+// and a random one would differ in time for that reason alone. That
+// difference reveals nothing the signature does not publish -- the digest's
+// every consequence is in it -- so it is not a leak, and a test that always
+// reported one would be noise.
+
+const slh_pk_seed: [16]u8 = @splat(0x6c);
+
+fn slhOp(comptime S: type, comptime which: enum { chain, fors, prf }) fn (*const Input) u64 {
+    return struct {
+        fn op(input: *const Input) u64 {
+            const sk_seed = input.key[0..16];
+            const start = cycles();
+            const out = switch (which) {
+                .chain => S.timing.wotsChain(&slh_pk_seed, sk_seed),
+                .fors => S.timing.forsLeaf(&slh_pk_seed, sk_seed),
+                .prf => S.timing.prf(&slh_pk_seed, sk_seed),
+            };
+            const end = cycles();
+            std.mem.doNotOptimizeAway(out);
+            return end - start;
+        }
+    }.op;
+}
+
 const measurements = [_]Measurement{
     .{ .name = "loop bound from data (control)", .prepare = zerosOrRandom, .op = leakyOp, .must_leak = true },
     .{ .name = "Des encrypt", .prepare = zerosOrRandom, .op = encryptOp },
@@ -369,6 +400,12 @@ const measurements = [_]Measurement{
     .{ .name = "isWeak", .prepare = weakOrRandom, .op = isWeakOp },
     .{ .name = "setOddParity + hasOddParity", .prepare = zerosOrRandom, .op = parityOp },
     .{ .name = "ff: three-byte secret exponent", .prepare = shortExponent, .op = shortSecretExponentOp },
+    .{ .name = "SLH-DSA SHA2 WOTS+ chain", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHA2_128f, .chain) },
+    .{ .name = "SLH-DSA SHA2 FORS leaf", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHA2_128f, .fors) },
+    .{ .name = "SLH-DSA SHA2 PRF", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHA2_128f, .prf) },
+    .{ .name = "SLH-DSA SHAKE WOTS+ chain", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHAKE_128f, .chain) },
+    .{ .name = "SLH-DSA SHAKE FORS leaf", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHAKE_128f, .fors) },
+    .{ .name = "SLH-DSA SHAKE PRF", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHAKE_128f, .prf) },
 };
 
 pub fn main(init: std.process.Init) !void {

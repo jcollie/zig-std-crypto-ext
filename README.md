@@ -10,8 +10,10 @@ The ciphers, modes, signatures and constructions `std.crypto` leaves out:
 block cipher, **RSA signing**, libsodium's **XChaCha20 secretbox and box**
 with the **HChaCha20** underneath them, the **CPace** PAKE, and the
 password-hash primitives **MD4**, **crypt(3) DES** and **Argon2 version 1.0**,
-and, for `std`'s post-quantum algorithms, **HashML-DSA** and the **PKCS#8
-and SubjectPublicKeyInfo** encodings of ML-DSA and ML-KEM keys.
+and, around `std`'s post-quantum algorithms, the hash-based signature
+**SLH-DSA** that `std` lacks, the pre-hash forms **HashML-DSA** and
+**HashSLH-DSA**, and the **PKCS#8 and SubjectPublicKeyInfo** encodings of
+ML-DSA, ML-KEM and SLH-DSA keys.
 
 Named for what it is rather than for its first occupant — it started as
 `zig-des`, and DES is now the smaller half of it.
@@ -105,6 +107,14 @@ certificate or a key file arrives as PKCS#8 or SubjectPublicKeyInfo inside
 PEM, as RFC 9881 [30] and RFC 9935 [31] specify. `pq_keys` is those
 encodings, for `std`'s own key types.
 
+SLH-DSA [32] is a gap of a different size: `std` has no hash-based signature
+at all. It is the conservative post-quantum signature, resting on nothing but
+the security of SHA-2 or SHAKE, which is why it is chosen where a signature
+has to stay trustworthy for decades — firmware, root certificates, archives —
+and why it is slow and its signatures are large. `slh_dsa` is all twelve of
+FIPS 205's parameter sets and HashSLH-DSA, with RFC 9909's key encodings
+[33].
+
 ## What it does promise
 
 Obsolete is not the same as careless, and two things are deliberately true of
@@ -191,6 +201,41 @@ parsing branches on the DER's structure and never on the key bytes inside it,
 and the comparisons of secret material are `std.crypto.timing_safe.eql`, so
 there is nothing here for `zig build timing` to measure.
 
+**SLH-DSA is constant-time wherever SHA-2 and SHAKE are.** The secret key
+only ever flows into the hash functions, and every branch and every address
+depends on the message digest, which the signature publishes. `zig build
+timing` measures the three places SK.seed is used — a WOTS+ chain, a FORS
+leaf and the PRF, in SHA2 and SHAKE — with the path through the hypertree
+held still. Signing as a whole is not measured, because its path is not
+still: which chains run how far is chosen by a digest that depends on the
+key, so a fixed key and a random one take different times for a reason that
+reveals nothing the signature does not.
+
+**SLH-DSA is a plain implementation, and slow.** It computes one hash at a
+time; implementations that run four or eight lanes of SHA-256 or Keccak at
+once are several times faster. Building a SHA2 parameter set's hashes on a
+copy of the state after PK.seed's padded block, which FIPS 205's padding is
+designed for, is the only optimization. `zig build bench` measures it. On a
+Ryzen 7 5800X, which has the SHA extensions, built ReleaseFast, it gave:
+
+| | keygen | sign | verify | signature |
+| --- | ---: | ---: | ---: | ---: |
+| SLH-DSA-SHA2-128s | 16.9 ms | 125 ms | 129 µs | 7,856 B |
+| SLH-DSA-SHA2-128f | 264 µs | 5.94 ms | 355 µs | 17,088 B |
+| SLH-DSA-SHA2-192s | 24.0 ms | 259 ms | 239 µs | 16,224 B |
+| SLH-DSA-SHA2-192f | 366 µs | 10.9 ms | 579 µs | 35,664 B |
+| SLH-DSA-SHA2-256s | 15.9 ms | 248 ms | 352 µs | 29,792 B |
+| SLH-DSA-SHA2-256f | 1.01 ms | 23.6 ms | 680 µs | 49,856 B |
+| SLH-DSA-SHAKE-128s | 80.8 ms | 602 ms | 546 µs | 7,856 B |
+| SLH-DSA-SHAKE-128f | 1.21 ms | 28.3 ms | 1.68 ms | 17,088 B |
+| SLH-DSA-SHAKE-192s | 112 ms | 1.01 s | 817 µs | 16,224 B |
+| SLH-DSA-SHAKE-192f | 1.77 ms | 46.1 ms | 2.51 ms | 35,664 B |
+| SLH-DSA-SHAKE-256s | 81.4 ms | 931 ms | 1.26 ms | 29,792 B |
+| SLH-DSA-SHAKE-256f | 5.12 ms | 108 ms | 3.15 ms | 49,856 B |
+
+The SHAKE sets are four to five times slower than the SHA2 ones here because
+this CPU computes SHA-256 in hardware and Keccak in software.
+
 ## What is here
 
 | | |
@@ -215,6 +260,9 @@ there is nothing here for `zig build timing` to measure.
 | `argon2.kdf` | Argon2d, Argon2i and Argon2id at **version 1.0 or 1.3**. `std.crypto.pwhash.argon2` computes only 1.3 [23]. Version 1.0 hashes, written by the reference implementation before 2016 [24], cannot be checked without it. It is `std`'s kdf vendored, with the version as a parameter, and it takes `std`'s own `Params` and `Mode`. |
 | `hash_mldsa.HashMLDSA44(Hash)`, `HashMLDSA65`, `HashMLDSA87` | FIPS 204 HashML-DSA [27]: ML-DSA over a digest of the message rather than the message, with the digest's OID bound into the signature, so it never verifies as a pure ML-DSA signature or the other way round. The keys and signatures are `std.crypto.sign.mldsa`'s own types, so one key signs both ways, and so is the lattice arithmetic; this supplies only the different prefix. `Hash` is any of the twelve digests FIPS 204 approves, from SHA-224 to SHAKE256, and anything else is a compile error. Streaming `Signer` and `Verifier`, context strings, hedged or deterministic signing, and `signDigest`/`verifyDigest` for a digest computed elsewhere. Checked against NIST's ACVP vectors [28]. |
 | `pq_keys.mldsa44`, `mldsa65`, `mldsa87`, `mlkem512`, `mlkem768`, `mlkem1024` | PKCS#8 private keys and SubjectPublicKeyInfo public keys, DER or PEM, for `std.crypto.sign.mldsa` and `std.crypto.kem.ml_kem` keys, as RFC 9881 [30] and RFC 9935 [31] have them. All three private key forms are read — seed, expanded and both — and a key that carries both, or a public key beside its private key, is refused if the parts disagree. Keys are written as the seed alone, the form both RFCs recommend and OpenSSL writes by default; `generate` keeps the seed that `std`'s own `generate` throws away, so a new key can always be stored. Checked against the RFCs' example keys, written back byte for byte, their deliberately inconsistent ones, and keys from OpenSSL [13]. |
+| `slh_dsa.SLHDSA_SHA2_128s` … `SLHDSA_SHAKE_256f` | FIPS 205 SLH-DSA [32], all twelve parameter sets, SHA2 and SHAKE at 128, 192 and 256 bits, small (`s`) or fast (`f`). Shaped like `std.crypto.sign.mldsa`: `KeyPair.generate` and `generateDeterministic`, `sign` and `signWithContext`, `Signature.verify` and a streaming `verifier`. Pure SLH-DSA signs a slice rather than a stream, because it reads the message twice; see `docs/adr/0004-slh-dsa-one-shot-signer.md`. The keys read and write themselves as RFC 9909 DER and PEM [33]. Checked against NIST's ACVP vectors [28] and OpenSSL [13]. |
+| `slh_dsa.HashSLHDSA(Params, Hash)` | FIPS 205 HashSLH-DSA, over any of the twelve digests FIPS 205 approves, with the same API as `hash_mldsa`: streaming on both sides, so it is the one to use for a message too large to hold. |
+| `pq_keys.slhdsa_sha2_128s` …, `pq_keys.hash_slhdsa_sha2_128s_with_sha256` … | RFC 9909's encodings of an SLH-DSA key under its parameter set's pure OID, and under the OID that binds it to HashSLH-DSA with one digest; RFC 9909 forbids using a key under one for signatures of the other. The private key is FIPS 205's raw 4n bytes, since SLH-DSA has no shorter seed form. |
 | `ff` | `std.crypto.ff` with one function put right — the only thing here that corrects the standard library rather than adding to it. See below. |
 
 ### The carried patches
@@ -371,6 +419,19 @@ var w: std.Io.Writer = .fixed(&out);
 try keys.writePrivateKeyPem(&w, fresh.seed.?);
 ```
 
+```zig
+const Slh = @import("std_crypto_ext").slh_dsa.SLHDSA_SHA2_128s;
+
+const kp: Slh.KeyPair = .generate(io);
+const sig = try kp.signWithContext(message, null, "firmware v1");
+try sig.verifyWithContext(message, kp.public_key, "firmware v1");
+
+// The key as RFC 9909 PKCS#8 PEM.
+var pem_out: [Slh.Keys.private_key_pem_length]u8 = undefined;
+var pw: std.Io.Writer = .fixed(&pem_out);
+try kp.secret_key.writePem(&pw);
+```
+
 The contexts are shaped like `std.crypto.core.aes`'s so that they read the same
 way as the cipher next door. That is a familiarity argument and not an
 interoperability one: `std.crypto.modes.ctr` reaches into
@@ -386,6 +447,7 @@ $ nix develop -c zig build test --summary all
 $ nix develop -c zig build fuzz --fuzz          # Zig's fuzzer, until interrupted
 $ nix develop -c zig build fuzz-run -- --seconds 60
 $ nix develop -c zig build timing
+$ nix develop -c zig build bench               # SLH-DSA, every parameter set
 ```
 
 **Every vector was cross-checked against OpenSSL's legacy provider** [13], not
@@ -472,6 +534,22 @@ keys, DER and PEM: a private key that is read is written back from its seed
 and read again as the same key, and a public key that is read is written back
 as exactly the bytes it came from, which strict DER and a fixed shape make the
 only correct answer.
+
+SLH-DSA is checked against NIST's ACVP vectors [28] for all twelve parameter
+sets: key generation, signature generation through the internal, pure and
+pre-hash interfaces, deterministic and hedged, with HashSLH-DSA over all
+twelve digests, and verification, including every kind of bad signature the
+vectors have — modified R, FORS or hypertree, modified message, too short
+and too long. Generated signatures are compared with the SHA-256 of NIST's,
+which is a byte-for-byte comparison without checking in 50 KB of hex a test,
+and each is then verified, which exercises the verifier on every parameter
+set. That test binary is built ReleaseSafe whatever `-Doptimize` says, since
+a Debug build signs the `s` sets too slowly for a test suite. RFC 9909's
+example key is read and written back byte for byte, and signatures OpenSSL
+3.5 made verify here. Its fuzz targets sign any message under any context,
+pure and pre-hash, and check each verifies, streamed in two parts, and does
+not verify as the other; and flip bytes in a real signature, which must be
+refused.
 
 The XChaCha20 box gets a target of its own, and two of its three properties are
 things no vector can say. Its construction has a seam in the middle — the first
@@ -645,6 +723,16 @@ $ nix develop -c zig build docs-serve   # http://127.0.0.1:8000
     Module-Lattice-Based Key-Encapsulation Mechanism (ML-KEM)*, RFC 9935,
     March 2026. <https://www.rfc-editor.org/info/rfc9935>. Likewise for
     ML-KEM.
+32. National Institute of Standards and Technology, *Stateless Hash-Based
+    Digital Signature Standard*, FIPS 205, 13 August 2024.
+    <https://doi.org/10.6028/NIST.FIPS.205>. Algorithms 1 to 23, from which
+    `slh_dsa.zig` is written, and Table 2's parameter sets.
+33. Kaveh Bashiri, Scott Fluhrer, Stefan-Lukas Gazdag, Daniel Van Geest and
+    Stavros Kousidis, *Internet X.509 Public Key Infrastructure -- Algorithm
+    Identifiers for the Stateless Hash-Based Digital Signature Algorithm
+    (SLH-DSA)*, RFC 9909, December 2025.
+    <https://www.rfc-editor.org/info/rfc9909>. The OIDs, the key encodings,
+    and the example key in Appendix C.
 
 ## Licence
 

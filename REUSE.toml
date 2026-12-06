@@ -30,3 +30,15 @@ path = ["tests/vectors/openssl/*.pem"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["tests/vectors/rfc9909/*.pem"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "IETF Trust and the persons identified as the document authors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = ["tests/vectors/openssl/*.sig", "tests/vectors/openssl/*.txt"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"

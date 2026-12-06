@@ -73,6 +73,7 @@ const Io = std.Io;
 
 const der = @import("der");
 const pem = @import("pem");
+const slh_dsa = @import("slh_dsa.zig");
 
 /// What can go wrong reading a key out of bytes somebody else wrote.
 pub const ParseError = error{
@@ -110,6 +111,115 @@ pub const mldsa87 = MlDsaKeys(mldsa.MLDSA87, 19);
 pub const mlkem512 = MlKemKeys(ml_kem.MLKem512, 1);
 pub const mlkem768 = MlKemKeys(ml_kem.MLKem768, 2);
 pub const mlkem1024 = MlKemKeys(ml_kem.MLKem1024, 3);
+
+// RFC 9909's: a pure SLH-DSA key under its parameter set's OID, and the same
+// key under the OID that binds it to HashSLH-DSA with one digest. RFC 9909
+// forbids using a key under one for signatures of the other.
+pub const slhdsa_sha2_128s = SlhKeys(slh_dsa.SLHDSA_SHA2_128s, 20);
+pub const slhdsa_sha2_128f = SlhKeys(slh_dsa.SLHDSA_SHA2_128f, 21);
+pub const slhdsa_sha2_192s = SlhKeys(slh_dsa.SLHDSA_SHA2_192s, 22);
+pub const slhdsa_sha2_192f = SlhKeys(slh_dsa.SLHDSA_SHA2_192f, 23);
+pub const slhdsa_sha2_256s = SlhKeys(slh_dsa.SLHDSA_SHA2_256s, 24);
+pub const slhdsa_sha2_256f = SlhKeys(slh_dsa.SLHDSA_SHA2_256f, 25);
+pub const slhdsa_shake_128s = SlhKeys(slh_dsa.SLHDSA_SHAKE_128s, 26);
+pub const slhdsa_shake_128f = SlhKeys(slh_dsa.SLHDSA_SHAKE_128f, 27);
+pub const slhdsa_shake_192s = SlhKeys(slh_dsa.SLHDSA_SHAKE_192s, 28);
+pub const slhdsa_shake_192f = SlhKeys(slh_dsa.SLHDSA_SHAKE_192f, 29);
+pub const slhdsa_shake_256s = SlhKeys(slh_dsa.SLHDSA_SHAKE_256s, 30);
+pub const slhdsa_shake_256f = SlhKeys(slh_dsa.SLHDSA_SHAKE_256f, 31);
+
+pub const hash_slhdsa_sha2_128s_with_sha256 = SlhKeys(slh_dsa.SLHDSA_SHA2_128s, 35);
+pub const hash_slhdsa_sha2_128f_with_sha256 = SlhKeys(slh_dsa.SLHDSA_SHA2_128f, 36);
+pub const hash_slhdsa_sha2_192s_with_sha512 = SlhKeys(slh_dsa.SLHDSA_SHA2_192s, 37);
+pub const hash_slhdsa_sha2_192f_with_sha512 = SlhKeys(slh_dsa.SLHDSA_SHA2_192f, 38);
+pub const hash_slhdsa_sha2_256s_with_sha512 = SlhKeys(slh_dsa.SLHDSA_SHA2_256s, 39);
+pub const hash_slhdsa_sha2_256f_with_sha512 = SlhKeys(slh_dsa.SLHDSA_SHA2_256f, 40);
+pub const hash_slhdsa_shake_128s_with_shake128 = SlhKeys(slh_dsa.SLHDSA_SHAKE_128s, 41);
+pub const hash_slhdsa_shake_128f_with_shake128 = SlhKeys(slh_dsa.SLHDSA_SHAKE_128f, 42);
+pub const hash_slhdsa_shake_192s_with_shake256 = SlhKeys(slh_dsa.SLHDSA_SHAKE_192s, 43);
+pub const hash_slhdsa_shake_192f_with_shake256 = SlhKeys(slh_dsa.SLHDSA_SHAKE_192f, 44);
+pub const hash_slhdsa_shake_256s_with_shake256 = SlhKeys(slh_dsa.SLHDSA_SHAKE_256s, 45);
+pub const hash_slhdsa_shake_256f_with_shake256 = SlhKeys(slh_dsa.SLHDSA_SHAKE_256f, 46);
+
+/// RFC 9909's encodings for one SLH-DSA parameter set under one OID. The
+/// private key is FIPS 205's raw `SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root`:
+/// SLH-DSA has no shorter seed form, since PK.root costs a whole top tree to
+/// recompute. For the same reason `PK.root` is taken from the key as it
+/// stands; a version 2 key's public key is checked against it.
+pub fn SlhKeys(comptime S: type, comptime arc: u8) type {
+    const oid = nistOid(3, arc);
+    const sk_length = S.SecretKey.encoded_length;
+    const pk_length = S.PublicKey.encoded_length;
+    const private_content_length = der.elementLength(1) + algorithmIdentifierLength(oid.len) + der.elementLength(sk_length);
+    const private_der_length = der.elementLength(private_content_length);
+    const public_der_length = spkiLength(oid.len, pk_length);
+
+    return struct {
+        pub const SecretKey = S.SecretKey;
+        pub const PublicKey = S.PublicKey;
+
+        pub const private_key_der_length = private_der_length;
+        pub const public_key_der_length = public_der_length;
+        pub const private_key_pem_length = pem.encodedLength(private_label, private_der_length);
+        pub const public_key_pem_length = pem.encodedLength(public_label, public_der_length);
+        pub const max_private_key_der_length = private_der_length + der.elementLength(pk_length + 1) + 1024;
+        pub const max_public_key_der_length = public_der_length;
+
+        pub fn privateKeyFromDer(bytes: []const u8) ParseError!SecretKey {
+            const info = try parseOneAsymmetricKey(bytes, &oid);
+            if (info.private_key.len != sk_length) return error.InvalidKey;
+            const sk: SecretKey = .fromBytes(info.private_key[0..sk_length].*);
+            if (info.public_key) |given| {
+                if (given.len != pk_length) return error.InvalidKey;
+                if (!std.mem.eql(u8, given, &sk.publicKey().toBytes())) return error.InconsistentKey;
+            }
+            return sk;
+        }
+
+        pub fn privateKeyFromPem(der_buf: []u8, text: []const u8) PemError!SecretKey {
+            return privateKeyFromDer(try pem.decode(der_buf, text, &.{private_label}));
+        }
+
+        pub fn publicKeyFromDer(bytes: []const u8) ParseError!PublicKey {
+            const key = try parseSpki(bytes, &oid);
+            if (key.len != pk_length) return error.InvalidKey;
+            return .fromBytes(key[0..pk_length].*);
+        }
+
+        pub fn publicKeyFromPem(der_buf: []u8, text: []const u8) PemError!PublicKey {
+            return publicKeyFromDer(try pem.decode(der_buf, text, &.{public_label}));
+        }
+
+        /// PKCS#8 version 1 DER, `private_key_der_length` bytes of it.
+        pub fn writePrivateKeyDer(w: *Io.Writer, secret_key: SecretKey) Io.Writer.Error!void {
+            var bytes = secret_key.toBytes();
+            defer crypto.secureZero(u8, &bytes);
+            try der.writeHeader(w, der.tag.sequence, private_content_length);
+            try der.writeUnsignedInteger(w, &.{0});
+            try writeAlgorithmIdentifier(w, &oid);
+            try der.writeElement(w, der.tag.octet_string, &bytes);
+        }
+
+        pub fn writePublicKeyDer(w: *Io.Writer, public_key: PublicKey) Io.Writer.Error!void {
+            try writeSpki(w, &oid, &public_key.toBytes());
+        }
+
+        pub fn writePrivateKeyPem(w: *Io.Writer, secret_key: SecretKey) Io.Writer.Error!void {
+            var buf: [private_der_length]u8 = undefined;
+            defer crypto.secureZero(u8, &buf);
+            var dw: Io.Writer = .fixed(&buf);
+            writePrivateKeyDer(&dw, secret_key) catch unreachable;
+            try pem.encode(w, private_label, &buf);
+        }
+
+        pub fn writePublicKeyPem(w: *Io.Writer, public_key: PublicKey) Io.Writer.Error!void {
+            var buf: [public_der_length]u8 = undefined;
+            var dw: Io.Writer = .fixed(&buf);
+            writePublicKeyDer(&dw, public_key) catch unreachable;
+            try pem.encode(w, public_label, &buf);
+        }
+    };
+}
 
 /// RFC 9881's encodings for one ML-DSA parameter set.
 fn MlDsaKeys(comptime M: type, comptime arc: u8) type {
@@ -273,33 +383,11 @@ fn Keys(comptime s: anytype) type {
 
         /// A private key from PKCS#8 DER, in any of its three forms.
         pub fn privateKeyFromDer(bytes: []const u8) ParseError!PrivateKey {
-            var outer: der.Reader = .init(bytes);
-            var info = try outer.takeSequence();
-            try outer.finish();
-
-            const version = try info.takeUnsignedInteger();
-            // 0 is PKCS#8's PrivateKeyInfo; 1 is RFC 5958's
-            // OneAsymmetricKey, which may carry the public key.
-            if (version.len != 1 or version[0] > 1) return error.UnsupportedKeyType;
-            try takeAlgorithmIdentifier(&info);
-            const choice = try info.take(der.tag.octet_string);
-
-            // Attributes, `[0]`, are skipped; the public key, `[1]`, is kept
-            // to be checked against the private key.
-            if (info.peek() == der.tag.contextConstructed(0)) _ = try info.takeAny();
-            var public_bytes: ?[]const u8 = null;
-            if (info.peek() == der.tag.contextPrimitive(1)) {
-                if (version[0] != 1) return error.MalformedDer;
-                const bits = try info.take(der.tag.contextPrimitive(1));
-                if (bits.len < 1 or bits[0] != 0) return error.MalformedDer;
-                public_bytes = bits[1..];
-            }
-            try info.finish();
-
-            const key = try fromChoice(choice);
-            if (public_bytes) |p| {
-                if (p.len != public_length) return error.InvalidKey;
-                const given = try s.publicKeyFromBytes(p[0..public_length]);
+            const info = try parseOneAsymmetricKey(bytes, &oid);
+            const key = try fromChoice(info.private_key);
+            if (info.public_key) |pk_bytes| {
+                if (pk_bytes.len != public_length) return error.InvalidKey;
+                const given = try s.publicKeyFromBytes(pk_bytes[0..public_length]);
                 const ours = s.publicKeyOf(key.key_pair);
                 if (!std.mem.eql(u8, &given.toBytes(), &ours.toBytes())) return error.InconsistentKey;
             }
@@ -315,26 +403,13 @@ fn Keys(comptime s: anytype) type {
 
         /// A public key from SubjectPublicKeyInfo DER.
         pub fn publicKeyFromDer(bytes: []const u8) ParseError!PublicKey {
-            var outer: der.Reader = .init(bytes);
-            var spki = try outer.takeSequence();
-            try outer.finish();
-            try takeAlgorithmIdentifier(&spki);
-            const key = try spki.takeBitString();
-            try spki.finish();
+            const key = try parseSpki(bytes, &oid);
             if (key.len != public_length) return error.InvalidKey;
             return s.publicKeyFromBytes(key[0..public_length]);
         }
 
         pub fn publicKeyFromPem(der_buf: []u8, text: []const u8) PemError!PublicKey {
             return publicKeyFromDer(try pem.decode(der_buf, text, &.{public_label}));
-        }
-
-        /// The `AlgorithmIdentifier`: this parameter set's OID and nothing
-        /// after it, since both RFCs require the parameters to be absent.
-        fn takeAlgorithmIdentifier(r: *der.Reader) ParseError!void {
-            var alg = try r.takeSequence();
-            if (!std.mem.eql(u8, try alg.takeOid(), &oid)) return error.UnsupportedKeyType;
-            try alg.finish();
         }
 
         /// The private key CHOICE, told apart by its tag: `[0]` for the
@@ -381,16 +456,14 @@ fn Keys(comptime s: anytype) type {
         pub fn writePrivateKeyDer(w: *Io.Writer, seed: Seed) Io.Writer.Error!void {
             try der.writeHeader(w, der.tag.sequence, version_length + alg_id_length + der.elementLength(seed_choice_length));
             try der.writeUnsignedInteger(w, &.{0});
-            try writeAlgorithmIdentifier(w);
+            try writeAlgorithmIdentifier(w, &oid);
             try der.writeHeader(w, der.tag.octet_string, seed_choice_length);
             try der.writeElement(w, der.tag.contextPrimitive(0), &seed);
         }
 
         /// SubjectPublicKeyInfo DER, `public_key_der_length` bytes of it.
         pub fn writePublicKeyDer(w: *Io.Writer, public_key: PublicKey) Io.Writer.Error!void {
-            try der.writeHeader(w, der.tag.sequence, alg_id_length + der.elementLength(public_length + 1));
-            try writeAlgorithmIdentifier(w);
-            try der.writeBitString(w, &public_key.toBytes());
+            try writeSpki(w, &oid, &public_key.toBytes());
         }
 
         pub fn writePrivateKeyPem(w: *Io.Writer, seed: Seed) Io.Writer.Error!void {
@@ -407,12 +480,78 @@ fn Keys(comptime s: anytype) type {
             writePublicKeyDer(&dw, public_key) catch unreachable;
             try pem.encode(w, public_label, &buf);
         }
-
-        fn writeAlgorithmIdentifier(w: *Io.Writer) Io.Writer.Error!void {
-            try der.writeHeader(w, der.tag.sequence, der.elementLength(oid.len));
-            try der.writeElement(w, der.tag.oid, &oid);
-        }
     };
+}
+
+// -- the envelopes, shared by every scheme -----------------------------------
+
+/// What a PKCS#8 / OneAsymmetricKey holds: the scheme's private key bytes,
+/// and the public key when version 2 carries one.
+const OneAsymmetricKey = struct {
+    private_key: []const u8,
+    public_key: ?[]const u8,
+};
+
+/// PKCS#8 version 1 (`PrivateKeyInfo`) or version 2 (RFC 5958's
+/// `OneAsymmetricKey`) for the algorithm `oid`. Attributes are skipped.
+fn parseOneAsymmetricKey(bytes: []const u8, oid: []const u8) ParseError!OneAsymmetricKey {
+    var outer: der.Reader = .init(bytes);
+    var info = try outer.takeSequence();
+    try outer.finish();
+
+    const version = try info.takeUnsignedInteger();
+    if (version.len != 1 or version[0] > 1) return error.UnsupportedKeyType;
+    try takeAlgorithmIdentifier(&info, oid);
+    const private_key = try info.take(der.tag.octet_string);
+
+    if (info.peek() == der.tag.contextConstructed(0)) _ = try info.takeAny();
+    var public_key: ?[]const u8 = null;
+    if (info.peek() == der.tag.contextPrimitive(1)) {
+        if (version[0] != 1) return error.MalformedDer;
+        const bits = try info.take(der.tag.contextPrimitive(1));
+        if (bits.len < 1 or bits[0] != 0) return error.MalformedDer;
+        public_key = bits[1..];
+    }
+    try info.finish();
+    return .{ .private_key = private_key, .public_key = public_key };
+}
+
+/// A SubjectPublicKeyInfo for the algorithm `oid`, as the key's bytes.
+fn parseSpki(bytes: []const u8, oid: []const u8) ParseError![]const u8 {
+    var outer: der.Reader = .init(bytes);
+    var spki = try outer.takeSequence();
+    try outer.finish();
+    try takeAlgorithmIdentifier(&spki, oid);
+    const key = try spki.takeBitString();
+    try spki.finish();
+    return key;
+}
+
+/// The `AlgorithmIdentifier`: `oid` and nothing after it, since every
+/// specification here requires the parameters to be absent.
+fn takeAlgorithmIdentifier(r: *der.Reader, oid: []const u8) ParseError!void {
+    var alg = try r.takeSequence();
+    if (!std.mem.eql(u8, try alg.takeOid(), oid)) return error.UnsupportedKeyType;
+    try alg.finish();
+}
+
+fn algorithmIdentifierLength(oid_len: usize) usize {
+    return der.elementLength(der.elementLength(oid_len));
+}
+
+fn writeAlgorithmIdentifier(w: *Io.Writer, oid: []const u8) Io.Writer.Error!void {
+    try der.writeHeader(w, der.tag.sequence, der.elementLength(oid.len));
+    try der.writeElement(w, der.tag.oid, oid);
+}
+
+fn spkiLength(oid_len: usize, key_len: usize) usize {
+    return der.elementLength(algorithmIdentifierLength(oid_len) + der.elementLength(key_len + 1));
+}
+
+fn writeSpki(w: *Io.Writer, oid: []const u8, key: []const u8) Io.Writer.Error!void {
+    try der.writeHeader(w, der.tag.sequence, algorithmIdentifierLength(oid.len) + der.elementLength(key.len + 1));
+    try writeAlgorithmIdentifier(w, oid);
+    try der.writeBitString(w, key);
 }
 
 // -- tests -------------------------------------------------------------------

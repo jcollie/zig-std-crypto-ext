@@ -62,6 +62,25 @@ pub fn build(b: *std.Build) void {
         })).step);
     }
 
+    // SLH-DSA against NIST's ACVP vectors. ReleaseSafe whatever -Doptimize
+    // says, with the library built the same way beside it, because a Debug
+    // build signs the `s` parameter sets too slowly for a test suite; safe
+    // rather than fast, so every check that makes a failure a failure stays.
+    const slh_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
+    _ = addEncodings(b, slh_mod);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/slh_dsa.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "std_crypto_ext", .module = slh_mod }},
+        }),
+    })).step);
+
     // The fuzz targets: what the ciphers and modes must do with keys and data
     // nobody chose.
     // `src/ff.zig` is a carried patch of a standard library file, so what it
@@ -139,6 +158,31 @@ pub fn build(b: *std.Build) void {
     // `zig build test` would not notice.
     const check_step = b.step("check", "Compile everything without running it");
     check_step.dependOn(&fuzz_run.step);
+
+    // How long SLH-DSA takes here, for every parameter set: ReleaseFast for
+    // the host, like the timing tool, since a Debug build's numbers say
+    // nothing about anyone's deployment. `tools/bench.zig` says more.
+    const bench_lib = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseFast,
+    });
+    _ = addEncodings(b, bench_lib);
+    const bench = b.addExecutable(.{
+        .name = "zig-std-crypto-ext-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "std_crypto_ext", .module = bench_lib }},
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.stdio = .inherit;
+    run_bench.addPassthruArgs();
+    const bench_step = b.step("bench", "Time SLH-DSA key generation, signing and verification");
+    bench_step.dependOn(&run_bench.step);
+    check_step.dependOn(&bench.step);
 
     // The constant-time claim, measured: `zig build timing` times the cipher
     // and the key helpers on fixed and on random inputs and asks a t-test

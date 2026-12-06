@@ -167,3 +167,81 @@ test "a version 2 key with the right public key is read, and with the wrong one 
         }
     }
 }
+
+test "RFC 9909's example SLH-DSA keys, read and written back byte for byte" {
+    const keys = pq_keys.slhdsa_sha2_128s;
+    var buf: [keys.max_private_key_der_length]u8 = undefined;
+    const sk = try keys.privateKeyFromPem(&buf, vector("rfc9909/slh-dsa-sha2-128s-private"));
+    var pbuf: [keys.max_public_key_der_length]u8 = undefined;
+    const pk = try keys.publicKeyFromPem(&pbuf, vector("rfc9909/slh-dsa-sha2-128s-public"));
+    try testing.expectEqualSlices(u8, &pk.toBytes(), &sk.publicKey().toBytes());
+
+    var text: [keys.private_key_pem_length]u8 = undefined;
+    var w: Io.Writer = .fixed(&text);
+    try keys.writePrivateKeyPem(&w, sk);
+    try testing.expectEqualStrings(vector("rfc9909/slh-dsa-sha2-128s-private"), w.buffered());
+
+    var ptext: [keys.public_key_pem_length]u8 = undefined;
+    var pw: Io.Writer = .fixed(&ptext);
+    try keys.writePublicKeyPem(&pw, pk);
+    try testing.expectEqualStrings(vector("rfc9909/slh-dsa-sha2-128s-public"), pw.buffered());
+
+    // The same key under its HashSLH-DSA OID is a different key type.
+    try testing.expectError(
+        error.UnsupportedKeyType,
+        pq_keys.hash_slhdsa_sha2_128s_with_sha256.privateKeyFromPem(&buf, vector("rfc9909/slh-dsa-sha2-128s-private")),
+    );
+}
+
+test "OpenSSL's SLH-DSA keys and their public keys" {
+    inline for (.{
+        .{ pq_keys.slhdsa_sha2_128f, "openssl/slh-dsa-sha2-128f" },
+        .{ pq_keys.slhdsa_shake_256s, "openssl/slh-dsa-shake-256s" },
+    }) |c| {
+        const keys = c[0];
+        var buf: [keys.max_private_key_der_length]u8 = undefined;
+        const sk = try keys.privateKeyFromPem(&buf, vector(c[1]));
+        var pbuf: [keys.max_public_key_der_length]u8 = undefined;
+        const pk = try keys.publicKeyFromPem(&pbuf, vector(c[1] ++ "-public"));
+        try testing.expectEqualSlices(u8, &pk.toBytes(), &sk.publicKey().toBytes());
+    }
+}
+
+test "an SLH-DSA version 2 key whose public key disagrees is refused" {
+    const keys = pq_keys.slhdsa_sha2_128s;
+    var buf: [keys.max_private_key_der_length]u8 = undefined;
+    const sk = try keys.privateKeyFromPem(&buf, vector("rfc9909/slh-dsa-sha2-128s-private"));
+    for ([_]bool{ true, false }) |own| {
+        var pk = sk.publicKey().toBytes();
+        if (!own) pk[pk.len - 1] ^= 1;
+        const sk_bytes = sk.toBytes();
+        var out: [keys.max_private_key_der_length]u8 = undefined;
+        var w: Io.Writer = .fixed(&out);
+        const body_len = 3 + 13 + 2 + sk_bytes.len + 2 + 1 + pk.len;
+        try w.writeAll(&.{ 0x30, @intCast(body_len) });
+        try w.writeAll("\x02\x01\x01" ++ "\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x14");
+        try w.writeAll(&.{ 0x04, @intCast(sk_bytes.len) });
+        try w.writeAll(&sk_bytes);
+        try w.writeAll(&.{ 0x81, @intCast(pk.len + 1), 0x00 });
+        try w.writeAll(&pk);
+        if (own) {
+            _ = try keys.privateKeyFromDer(w.buffered());
+        } else {
+            try testing.expectError(error.InconsistentKey, keys.privateKeyFromDer(w.buffered()));
+        }
+    }
+}
+
+test "an SLH-DSA key's own methods are the pure OID's encodings" {
+    const S = @import("std_crypto_ext").slh_dsa.SLHDSA_SHA2_128s;
+    var buf: [S.Keys.max_private_key_der_length]u8 = undefined;
+    const sk = try S.SecretKey.fromPem(&buf, vector("rfc9909/slh-dsa-sha2-128s-private"));
+    var text: [S.Keys.private_key_pem_length]u8 = undefined;
+    var w: Io.Writer = .fixed(&text);
+    try sk.writePem(&w);
+    try testing.expectEqualStrings(vector("rfc9909/slh-dsa-sha2-128s-private"), w.buffered());
+    var ptext: [S.Keys.public_key_pem_length]u8 = undefined;
+    var pw: Io.Writer = .fixed(&ptext);
+    try sk.publicKey().writePem(&pw);
+    try testing.expectEqualStrings(vector("rfc9909/slh-dsa-sha2-128s-public"), pw.buffered());
+}

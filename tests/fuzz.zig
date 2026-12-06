@@ -36,6 +36,7 @@ const der = @import("der");
 const pem = @import("pem");
 const hash_mldsa = des.hash_mldsa;
 const pq_keys = des.pq_keys;
+const slh_dsa = des.slh_dsa;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
@@ -813,7 +814,9 @@ fn fuzzHashMldsaForge(_: void, smith: *Smith) !void {
         const at = smith.valueRangeAtMost(u16, 0, forged.len - 1);
         forged[at] ^= smith.valueRangeAtMost(u8, 1, 255);
     }
-    if (std.mem.eql(u8, &forged, &valid)) return; // two flips cancelled
+    // Flips that cancel would leave a valid signature; one more makes every
+    // input a forgery.
+    if (std.mem.eql(u8, &forged, &valid)) forged[forged.len - 1] ^= 1;
 
     const sig = FuzzHashMLDSA.Signature.fromBytes(forged) catch return;
     try testing.expectError(error.SignatureVerificationFailed, FuzzHashMLDSA.verify(sig, msg, kp.public_key));
@@ -832,6 +835,83 @@ const hash_mldsa_seeds = [_][]const u8{
     "\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x2a\x00\x00\x00\x00\x00\x00\x00",
 };
 
+// -- SLH-DSA ----------------------------------------------------------------------
+//
+// SHA2-128f: the cheapest set to sign with, and the SHA2 instantiation, with
+// its compressed addresses and its MGF1, is the one with more to get wrong.
+
+const FuzzSlh = slh_dsa.SLHDSA_SHA2_128f;
+const FuzzHashSlh = slh_dsa.HashSLHDSA(FuzzSlh, Sha256);
+
+var slh_kp: ?FuzzSlh.KeyPair = null;
+
+fn slhKeyPair() FuzzSlh.KeyPair {
+    if (slh_kp == null) slh_kp = FuzzSlh.KeyPair.generateDeterministic(@splat(0x5b));
+    return slh_kp.?;
+}
+
+/// Any message under any context, pure and pre-hash: each signature
+/// verifies, streamed in two parts, and neither verifies as the other.
+fn fuzzSlhSign(_: void, smith: *Smith) !void {
+    const kp = slhKeyPair();
+    var msg_buf: [512]u8 = undefined;
+    var ctx_buf: [255]u8 = undefined;
+    const msg = msg_buf[0..smith.slice(&msg_buf)];
+    const ctx = ctx_buf[0..smith.slice(&ctx_buf)];
+    const split = smith.valueRangeAtMost(u16, 0, @intCast(msg.len));
+    const noise: ?[FuzzSlh.noise_length]u8 = if (smith.value(bool)) @splat(smith.value(u8)) else null;
+
+    const pure = try kp.signWithContext(msg, noise, ctx);
+    var v = try pure.verifierWithContext(kp.public_key, ctx);
+    v.update(msg[0..split]);
+    v.update(msg[split..]);
+    try v.verify();
+
+    const pre = try FuzzHashSlh.signWithContext(msg, &kp.secret_key, noise, ctx);
+    try FuzzHashSlh.verifyWithContext(&pre, msg, kp.public_key, ctx);
+    try testing.expectError(error.SignatureVerificationFailed, pre.verifyWithContext(msg, kp.public_key, ctx));
+    try testing.expectError(error.SignatureVerificationFailed, FuzzHashSlh.verifyWithContext(&pure, msg, kp.public_key, ctx));
+}
+
+test "fuzz slh-dsa signing" {
+    for (slh_seeds) |seed| try Driven(fuzzSlhSign).run(seed);
+    try testing.fuzz({}, fuzzSlhSign, .{});
+}
+
+var slh_valid: ?FuzzSlh.Signature = null;
+
+/// A real signature with bytes changed must be refused. Every byte of an
+/// SLH-DSA signature feeds the root that is compared, so there is no
+/// encoding to reject first: every flip reaches the hashing.
+fn fuzzSlhForge(_: void, smith: *Smith) !void {
+    const kp = slhKeyPair();
+    const msg = "the message that was signed";
+    if (slh_valid == null) slh_valid = kp.sign(msg, null);
+    var forged = slh_valid.?;
+    var flips: usize = 0;
+    while (flips < 4) : (flips += 1) {
+        const at = smith.valueRangeAtMost(u16, 0, forged.bytes.len - 1);
+        forged.bytes[at] ^= smith.valueRangeAtMost(u8, 1, 255);
+    }
+    // Flips that cancel -- which is what an input too short to say anything
+    // gives, the same flip four times -- would leave a valid signature;
+    // one more flip makes every input a forgery that reaches the hashing.
+    if (std.mem.eql(u8, &forged.bytes, &slh_valid.?.bytes)) forged.bytes[0] ^= 1;
+    try testing.expectError(error.SignatureVerificationFailed, forged.verify(msg, kp.public_key));
+}
+
+test "fuzz slh-dsa forgery" {
+    for (slh_seeds) |seed| try Driven(fuzzSlhForge).run(seed);
+    try testing.fuzz({}, fuzzSlhForge, .{});
+}
+
+/// Laid out as `fuzzSlhSign` reads them.
+const slh_seeds = [_][]const u8{
+    "",
+    "\x07\x00\x00\x00message\x03\x00\x00\x00ctx\x03\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00",
+};
+
 // -- post-quantum key encodings --------------------------------------------------
 //
 // One ML-DSA and one ML-KEM parameter set: the encodings are generic over
@@ -842,6 +922,25 @@ const hash_mldsa_seeds = [_][]const u8{
 fn pqPrivateProperty(input: []const u8) !void {
     try pqPrivateOne(pq_keys.mldsa44, input);
     try pqPrivateOne(pq_keys.mlkem512, input);
+    try slhPrivateOne(pq_keys.slhdsa_sha2_128s, input);
+}
+
+/// SLH-DSA's private key has no seed form; one that is read is written back
+/// and must read again as the same key.
+fn slhPrivateOne(comptime keys: type, input: []const u8) !void {
+    var buf: [keys.max_private_key_der_length]u8 = undefined;
+    const results = [_]pq_keys.PemError!keys.SecretKey{
+        keys.privateKeyFromDer(input),
+        keys.privateKeyFromPem(&buf, input),
+    };
+    for (results) |result| {
+        const sk = result catch continue;
+        var out: [keys.private_key_der_length]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        try keys.writePrivateKeyDer(&w, sk);
+        const again = try keys.privateKeyFromDer(&out);
+        try testing.expectEqualSlices(u8, &sk.toBytes(), &again.toBytes());
+    }
 }
 
 fn pqPrivateOne(comptime keys: type, input: []const u8) !void {
@@ -871,6 +970,7 @@ fn pqPrivateOne(comptime keys: type, input: []const u8) !void {
 fn pqPublicProperty(input: []const u8) !void {
     try pqPublicOne(pq_keys.mldsa44, input);
     try pqPublicOne(pq_keys.mlkem512, input);
+    try pqPublicOne(pq_keys.slhdsa_sha2_128s, input);
 }
 
 fn pqPublicOne(comptime keys: type, input: []const u8) !void {
@@ -931,6 +1031,8 @@ const pq_key_seeds = [_][]const u8{
     @embedFile("vectors/rfc9881/ml-dsa-44-public.pem"),
     @embedFile("vectors/rfc9935/ml-kem-512-expanded.pem"),
     @embedFile("vectors/rfc9935/ml-kem-512-public.pem"),
+    @embedFile("vectors/rfc9909/slh-dsa-sha2-128s-private.pem"),
+    @embedFile("vectors/rfc9909/slh-dsa-sha2-128s-public.pem"),
 };
 
 // -- the password primitives ---------------------------------------------------
@@ -1200,6 +1302,18 @@ pub const all = [_]Target{
         .run = Driven(fuzzPqPublic).run,
         .corpus = &pq_key_seeds,
         .content_max = 4096,
+    },
+    .{
+        .name = "slh-sign",
+        .run = Driven(fuzzSlhSign).run,
+        .corpus = &slh_seeds,
+        .content_max = 512,
+    },
+    .{
+        .name = "slh-forge",
+        .run = Driven(fuzzSlhForge).run,
+        .corpus = &slh_seeds,
+        .content_max = 64,
     },
     .{
         .name = "verify",
