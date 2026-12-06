@@ -10,6 +10,7 @@ on:
 jobs:
   test:
     runs-on: nixos-do-s
+    enable-openid-connect: true
     steps:
       - name: Check out
         uses: https://code.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -18,18 +19,29 @@ jobs:
         run: nix develop -c reuse lint
 
       - name: Check Zig formatting compliance
-        run: nix develop -c zig fmt --check .
+        run: nix develop -c zig fmt --exclude zig-pkg --check .
 
       - name: Test
         run: nix develop -c zig build test --summary all
+
+      - name: Build
+        run: nix develop -c zig build
 
       - name: Compile everything without running it
         run: nix develop -c zig build check
 
       # Bounded by a count rather than a clock, so that the run is the same on
-      # every machine and a slow runner does not mean a shallower test.
+      # every machine and a slow runner does not mean a shallower test. Each
+      # target gets the count divided by its cost (tests/fuzz.zig), so that
+      # the targets that sign on every input do not outlast the runner.
       - name: Fuzz
         run: nix develop -c zig build fuzz-run -- --iterations 500000
+
+      - name: Push to the cache
+        if: ${{ !cancelled() && forge.ref == 'refs/heads/main' }}
+        uses: https://git.jcollie.dev/jeff/niks3-push@3f85f501658e379783381291241c6f8315a92716
+        with:
+          server-url: https://niks3.jcollie.dev
 
   # Published only from main, so that a branch build cannot replace the site
   # with a work in progress, and only after `test` has passed, so that it
@@ -38,6 +50,7 @@ jobs:
     needs: test
     if: ${{ forge.ref == 'refs/heads/main' }}
     runs-on: nixos-do-s
+    enable-openid-connect: true
     steps:
       - name: Check out
         uses: https://code.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,3 +64,9 @@ jobs:
           --server jcollie.page
           --token ${{ forge.token }}
           --upload-dir zig-out/docs
+
+      - name: Push to the cache
+        if: ${{ !cancelled() }}
+        uses: https://git.jcollie.dev/jeff/niks3-push@3f85f501658e379783381291241c6f8315a92716
+        with:
+          server-url: https://niks3.jcollie.dev
