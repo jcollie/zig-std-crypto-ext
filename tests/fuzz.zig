@@ -39,6 +39,7 @@ const pq_keys = des.pq_keys;
 const slh_dsa = des.slh_dsa;
 const lms = des.lms;
 const x509 = des.x509;
+const P521Ecdsa = des.ecdsa.EcdsaP521Sha512;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
@@ -1052,6 +1053,73 @@ const x509_seeds = [_][]const u8{
     @embedFile("vectors/x509/ed25519-root.pem"),
 };
 
+// -- P-521 ---------------------------------------------------------------------------
+//
+// A point and a DER signature from bytes nobody chose, which must be read
+// without fault and never verify; and a real signature with bytes changed,
+// which must be refused.
+
+var p521_kp: ?P521Ecdsa.KeyPair = null;
+var p521_sig: ?P521Ecdsa.Signature = null;
+
+fn p521KeyPair() P521Ecdsa.KeyPair {
+    if (p521_kp == null) p521_kp = P521Ecdsa.KeyPair.generateDeterministic(@splat(0x52)) catch unreachable;
+    return p521_kp.?;
+}
+
+fn fuzzP521Parse(_: void, smith: *Smith) !void {
+    var point_buf: [133]u8 = undefined;
+    var sig_buf: [160]u8 = undefined;
+    const point = point_buf[0..smith.slice(&point_buf)];
+    const sig_der = sig_buf[0..smith.slice(&sig_buf)];
+    if (P521Ecdsa.PublicKey.fromSec1(point)) |pk| {
+        // SEC1's single zero byte is the identity, which reads as std's P-384
+        // reads it and has no uncompressed form to write back.
+        if (point.len == 1) return;
+        // A point that parses is on the curve, and writes back as itself.
+        const back = try P521Ecdsa.PublicKey.fromSec1(&pk.toUncompressedSec1());
+        try testing.expectEqualSlices(u8, &pk.toUncompressedSec1(), &back.toUncompressedSec1());
+    } else |_| {}
+    if (P521Ecdsa.Signature.fromDer(sig_der)) |sig| {
+        // Strict DER is canonical: what parses writes back as itself.
+        var out: [P521Ecdsa.Signature.der_encoded_length_max]u8 = undefined;
+        try testing.expectEqualSlices(u8, sig_der, sig.toDer(&out));
+        // Refused, whether as a bad signature or as a non-canonical scalar.
+        if (sig.verify("m", p521KeyPair().public_key)) |_| return error.TestUnexpectedResult else |_| {}
+    } else |_| {}
+}
+
+test "fuzz p521 parsing" {
+    for (p521_seeds) |seed| try Driven(fuzzP521Parse).run(seed);
+    try testing.fuzz({}, fuzzP521Parse, .{});
+}
+
+fn fuzzP521Forge(_: void, smith: *Smith) !void {
+    const kp = p521KeyPair();
+    const msg = "the message that was signed";
+    if (p521_sig == null) p521_sig = kp.sign(msg, null) catch unreachable;
+    var forged = p521_sig.?.toBytes();
+    const valid = forged;
+    for (0..4) |_| {
+        const at = smith.valueRangeAtMost(u16, 0, forged.len - 1);
+        forged[at] ^= smith.valueRangeAtMost(u8, 1, 255);
+    }
+    if (std.mem.eql(u8, &forged, &valid)) forged[forged.len - 1] ^= 1;
+    const sig = P521Ecdsa.Signature.fromBytes(forged);
+    if (sig.verify(msg, kp.public_key)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+test "fuzz p521 forgery" {
+    for (p521_seeds) |seed| try Driven(fuzzP521Forge).run(seed);
+    try testing.fuzz({}, fuzzP521Forge, .{});
+}
+
+const p521_seeds = [_][]const u8{
+    "",
+    "\x85\x00\x00\x00" ++ @embedFile("vectors/openssl/p521-public.bin") ++
+        "\x8b\x00\x00\x00" ++ @embedFile("vectors/openssl/p521-sha512.sig"),
+};
+
 // -- post-quantum key encodings --------------------------------------------------
 //
 // One ML-DSA and one ML-KEM parameter set: the encodings are generic over
@@ -1480,6 +1548,18 @@ pub const all = [_]Target{
         .run = Driven(fuzzX509).run,
         .corpus = &x509_seeds,
         .content_max = 8192,
+    },
+    .{
+        .name = "p521-parse",
+        .run = Driven(fuzzP521Parse).run,
+        .corpus = &p521_seeds,
+        .content_max = 160,
+    },
+    .{
+        .name = "p521-forge",
+        .run = Driven(fuzzP521Forge).run,
+        .corpus = &p521_seeds,
+        .content_max = 64,
     },
     .{
         .name = "verify",

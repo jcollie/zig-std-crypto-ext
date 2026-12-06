@@ -58,3 +58,24 @@ path = ["tests/vectors/x509/*.pem", "tests/vectors/x509/*.key", "tests/vectors/x
 precedence = "aggregate"
 SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
 SPDX-License-Identifier = "MIT"
+
+# Project Wycheproof's test vectors, reshaped as tests/vectors/wycheproof/README.md says.
+[[annotations]]
+path = ["tests/vectors/wycheproof/*.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Google LLC and the Project Wycheproof authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = ["tests/vectors/openssl/*.bin"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"
+
+# fiat-crypto's output, under fiat-crypto's own licence; see the header of
+# each file for how it was generated.
+[[annotations]]
+path = ["src/p521/p521_64.zig", "src/p521/p521_scalar_64.zig"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "The Fiat Cryptography Authors"
+SPDX-License-Identifier = "MIT OR Apache-2.0 OR BSD-1-Clause"

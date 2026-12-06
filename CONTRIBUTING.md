@@ -87,6 +87,13 @@ detail of `std` that is not public API — the `h` field in `hash_mldsa.zig`,
 `Bundle`'s map context in `x509.zig` — a test exists that fails when that
 detail changes.
 
+## Generated code
+
+`src/p521/p521_64.zig` and `p521_scalar_64.zig` are fiat-crypto output, not
+code to edit by hand. Each file's header gives the release binary that made
+it, its SHA-256, the exact command, and the two edits Zig 0.17 needed; to
+change the arithmetic, regenerate with that command and reapply them.
+
 ## Licensing
 
 New files are MIT, with an SPDX header, or an entry in `REUSE.toml` for

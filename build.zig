@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     // post-quantum key encodings against the RFCs' example keys and
     // OpenSSL's, and the LMS verifier against the RFCs' test cases and
     // NIST's.
-    for ([_][]const u8{ "tests/hash_mldsa.zig", "tests/pq_keys.zig", "tests/lms.zig", "tests/x509.zig" }) |path| {
+    for ([_][]const u8{ "tests/hash_mldsa.zig", "tests/pq_keys.zig", "tests/lms.zig", "tests/x509.zig", "tests/ecdsa.zig" }) |path| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(path),

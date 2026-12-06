@@ -27,9 +27,10 @@
 //!   (pure ML-DSA, empty context, as RFC 9881 has it). RSASSA-PSS, md2 and
 //!   md5 are recognized and parse, and verify with
 //!   `error.CertificateSignatureAlgorithmUnsupported`.
-//! * Public keys: rsaEncryption up to 4096 bits, id-ecPublicKey on P-256 and
-//!   P-384, Ed25519, ML-DSA-44/65/87. A P-521 key parses and verifies with
-//!   `error.CertificateSignatureNamedCurveUnsupported`, as in `std`.
+//! * Public keys: rsaEncryption up to 4096 bits, id-ecPublicKey on P-256,
+//!   P-384 and P-521, Ed25519, ML-DSA-44/65/87. P-521, which `std` refuses
+//!   with `error.CertificateSignatureNamedCurveUnsupported`, goes through
+//!   this library's `ecdsa` and `P521`.
 //!
 //! **This parser is strict DER**, through the same reader as every key
 //! format in this library: definite, minimal lengths, and nothing after the
@@ -45,6 +46,7 @@ const Io = std.Io;
 const testing = std.testing;
 
 const der = @import("der");
+const ecdsa = @import("ecdsa.zig");
 const rsa = @import("rsa.zig");
 
 const StdCertificate = crypto.Certificate;
@@ -531,10 +533,14 @@ pub fn verifySignature(
                 else => unreachable,
             };
             switch (curve) {
-                .p521 => return error.CertificateSignatureNamedCurveUnsupported,
-                inline .p256, .p384 => |c| {
-                    const Curve = if (c == .p256) crypto.ecc.P256 else crypto.ecc.P384;
-                    const Ecdsa = crypto.sign.ecdsa.Ecdsa(Curve, Hash);
+                inline .p256, .p384, .p521 => |c| {
+                    // P-256 and P-384 through std's ECDSA; P-521 through
+                    // this library's, which std has no curve for.
+                    const Ecdsa = switch (c) {
+                        .p256 => crypto.sign.ecdsa.Ecdsa(crypto.ecc.P256, Hash),
+                        .p384 => crypto.sign.ecdsa.Ecdsa(crypto.ecc.P384, Hash),
+                        .p521 => ecdsa.Ecdsa(@import("p521.zig").P521, Hash),
+                    };
                     const s = Ecdsa.Signature.fromDer(sig) catch return error.CertificateSignatureInvalid;
                     const pk = Ecdsa.PublicKey.fromSec1(key) catch return error.CertificatePublicKeyInvalid;
                     s.verify(message, pk) catch return error.CertificateSignatureInvalid;

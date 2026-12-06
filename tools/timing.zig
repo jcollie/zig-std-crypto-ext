@@ -126,6 +126,10 @@ const Measurement = struct {
     /// The positive control is expected to leak, and the run fails if it
     /// does not, because then nothing else can be believed either.
     must_leak: bool = false,
+    /// At most this many samples a class, for an operation slow enough that
+    /// the run's default would take hours. Fewer samples see less: a small
+    /// leak in such an operation needs `--samples` raised past this to show.
+    max_samples: ?usize = null,
 };
 
 fn measure(m: Measurement, samples_per_class: usize, random: std.Random, gpa: std.mem.Allocator) !Verdict {
@@ -389,6 +393,44 @@ fn slhOp(comptime S: type, comptime which: enum { chain, fors, prf }) fn (*const
     }.op;
 }
 
+// -- P-521 --------------------------------------------------------------------
+//
+// Scalar multiplication with a secret scalar: fixed against random, for the
+// base point, which goes through the precomputed table, and for another
+// point, which builds its table at run time. The scalar is the input's key
+// and block, 48 bytes of it, with the rest zero, so both classes are below
+// the order.
+
+const P521 = des.P521;
+
+fn p521Scalar(input: *const Input) [66]u8 {
+    var k: [66]u8 = @splat(0);
+    k[0..24].* = input.key;
+    k[24..48].* = input.block;
+    k[0] |= 1; // never zero
+    return k;
+}
+
+fn p521BaseOp(input: *const Input) u64 {
+    const k = p521Scalar(input);
+    const start = cycles();
+    const q = P521.basePoint.mul(k, .little) catch unreachable;
+    const end = cycles();
+    std.mem.doNotOptimizeAway(q);
+    return end - start;
+}
+
+fn p521PointOp(input: *const Input) u64 {
+    const k = p521Scalar(input);
+    // Not the base point, so not its table; made before the clock starts.
+    const other = P521.basePoint.dbl().dbl().dbl();
+    const start = cycles();
+    const q = other.mul(k, .little) catch unreachable;
+    const end = cycles();
+    std.mem.doNotOptimizeAway(q);
+    return end - start;
+}
+
 const measurements = [_]Measurement{
     .{ .name = "loop bound from data (control)", .prepare = zerosOrRandom, .op = leakyOp, .must_leak = true },
     .{ .name = "Des encrypt", .prepare = zerosOrRandom, .op = encryptOp },
@@ -406,6 +448,8 @@ const measurements = [_]Measurement{
     .{ .name = "SLH-DSA SHAKE WOTS+ chain", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHAKE_128f, .chain) },
     .{ .name = "SLH-DSA SHAKE FORS leaf", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHAKE_128f, .fors) },
     .{ .name = "SLH-DSA SHAKE PRF", .prepare = zerosOrRandom, .op = slhOp(des.slh_dsa.SLHDSA_SHAKE_128f, .prf) },
+    .{ .name = "P-521 base point mul", .prepare = zerosOrRandom, .op = p521BaseOp, .max_samples = 30_000 },
+    .{ .name = "P-521 other point mul", .prepare = zerosOrRandom, .op = p521PointOp, .max_samples = 30_000 },
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -438,7 +482,8 @@ pub fn main(init: std.process.Init) !void {
 
     var failed = false;
     for (measurements) |m| {
-        const v = try measure(m, samples_per_class, random, gpa);
+        const n = if (m.max_samples) |cap| @min(cap, samples_per_class) else samples_per_class;
+        const v = try measure(m, n, random, gpa);
         if (m.must_leak) {
             if (v != .leak) failed = true;
         } else if (v == .leak) {

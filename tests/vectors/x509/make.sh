@@ -49,12 +49,15 @@ key ed25519-root ED25519
 key mldsa65-leaf ML-DSA-65
 key shared-p256 EC ec_paramgen_curve:P-256
 key shared-mldsa44 ML-DSA-44
+key p521-ca EC ec_paramgen_curve:P-521
+key p521-leaf EC ec_paramgen_curve:P-521
 
 root mldsa44-root "/CN=ML-DSA-44 Root"
 root mldsa65-root "/CN=ML-DSA-65 Root"
 root mldsa87-root "/CN=ML-DSA-87 Root"
 root p256-ca "/CN=P-256 CA" sha256
 root p384-ca "/CN=P-384 CA" sha384
+root p521-ca "/CN=P-521 CA" sha512
 root rsa-ca "/CN=RSA CA" sha256
 root ed25519-root "/CN=Ed25519 Root"
 # Two CAs with one subject Name, a classical and an ML-DSA one.
@@ -70,6 +73,9 @@ leaf p256-by-mldsa p256-leaf "/CN=ecdsa.example" mldsa87-root "DNS:ecdsa.example
 # Classical chains, for parity with std.
 leaf rsa-by-rsa rsa-leaf "/CN=rsa.example" rsa-ca "DNS:rsa.example" sha256
 leaf p384-by-p384 p384-leaf "/CN=p384.example" p384-ca "DNS:p384.example" sha384
+# P-521, which std cannot verify: a CA and a leaf, and an ML-DSA leaf under it.
+leaf p521-by-p521 p521-leaf "/CN=p521.example" p521-ca "DNS:p521.example" sha512
+leaf mldsa-by-p521 mldsa44-leaf "/CN=mldsa521.example" p521-ca "DNS:mldsa521.example" sha512
 # Expired.
 leaf expired mldsa65-leaf "/CN=expired.example" mldsa44-root "DNS:expired.example" "" 20000101000000Z 20010101000000Z
 # One leaf from each of the two CAs that share a subject Name.

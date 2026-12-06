@@ -35,7 +35,8 @@ const all = .{
     "mldsa44-root",   "mldsa65-root",      "mldsa87-root", "p256-ca",        "p384-ca",
     "rsa-ca",         "ed25519-root",      "shared-p256",  "shared-mldsa44", "mldsa-by-mldsa",
     "mldsa-by-p256",  "p256-by-mldsa",     "rsa-by-rsa",   "p384-by-p384",   "expired",
-    "by-shared-p256", "by-shared-mldsa44", "cn-only",
+    "by-shared-p256", "by-shared-mldsa44", "cn-only",      "p521-ca",        "p521-by-p521",
+    "mldsa-by-p521",
 };
 
 test "every fixture parses, and every truncation of it is an error" {
@@ -92,6 +93,23 @@ test "roots verify under their own keys, and chains under their issuers" {
     try verifyPair("rsa-by-rsa", "rsa-ca", now);
     try verifyPair("p384-by-p384", "p384-ca", now);
     try verifyPair("cn-only", "mldsa44-root", now);
+    try verifyPair("p521-ca", "p521-ca", now);
+    try verifyPair("p521-by-p521", "p521-ca", now);
+    try verifyPair("mldsa-by-p521", "p521-ca", now);
+}
+
+test "P-521, which std parses and will not verify, verifies here" {
+    var sbuf: [16384]u8 = undefined;
+    var ibuf: [16384]u8 = undefined;
+    const sder = derOf(&sbuf, pem("p521-by-p521"));
+    const ider = derOf(&ibuf, pem("p521-ca"));
+    const theirs = try StdCertificate.parse(.{ .buffer = sder, .index = 0 });
+    const std_issuer = try StdCertificate.parse(.{ .buffer = ider, .index = 0 });
+    try testing.expectError(error.CertificateSignatureNamedCurveUnsupported, theirs.verify(std_issuer, now));
+    const ours = try x509.parse(sder);
+    try testing.expectEqual(x509.SignatureAlgorithm.ecdsa_with_SHA512, ours.signature_algorithm);
+    try testing.expectEqual(x509.NamedCurve.p521, ours.public_key_algorithm.ec);
+    try x509.verify(ours, try x509.parse(ider), now);
 }
 
 test "the errors std names, where std would give them" {
@@ -112,6 +130,7 @@ test "a changed byte in the signature or the signed bytes is refused" {
         .{ "p256-by-mldsa", "mldsa87-root" },
         .{ "rsa-by-rsa", "rsa-ca" },
         .{ "p384-by-p384", "p384-ca" },
+        .{ "p521-by-p521", "p521-ca" },
     }) |c| {
         const sder = derOf(&sbuf, pem(c[0]));
         const issuer = try x509.parse(derOf(&ibuf, pem(c[1])));

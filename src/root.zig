@@ -93,6 +93,9 @@ pub const pq_keys = @import("pq_keys.zig");
 pub const slh_dsa = @import("slh_dsa.zig");
 pub const lms = @import("lms.zig");
 pub const x509 = @import("x509.zig");
+pub const p521 = @import("p521.zig");
+pub const P521 = p521.P521;
+pub const ecdsa = @import("ecdsa.zig");
 /// HChaCha20, which `std.crypto` has and does not hand over: it is a private
 /// function inside the ChaCha implementation, reached only by
 /// `XChaCha20Poly1305`. libsodium's XChaCha20 box needs it a second time, to
@@ -160,6 +163,8 @@ test {
     _ = slh_dsa;
     _ = lms;
     _ = x509;
+    _ = p521;
+    _ = ecdsa;
     _ = @import("prehash.zig");
     _ = hchacha20;
     _ = xchacha20_secretbox;
