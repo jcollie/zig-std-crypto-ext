@@ -10,8 +10,8 @@ The ciphers, modes, signatures and constructions `std.crypto` leaves out:
 block cipher, **RSA signing**, libsodium's **XChaCha20 secretbox and box**
 with the **HChaCha20** underneath them, the **CPace** PAKE, and the
 password-hash primitives **MD4**, **crypt(3) DES** and **Argon2 version 1.0**,
-and, around `std`'s post-quantum algorithms, the hash-based signature
-**SLH-DSA** that `std` lacks, the pre-hash forms **HashML-DSA** and
+and, around `std`'s post-quantum algorithms, the hash-based signatures
+**SLH-DSA** and **LMS/HSS** (verification) that `std` lacks, the pre-hash forms **HashML-DSA** and
 **HashSLH-DSA**, and the **PKCS#8 and SubjectPublicKeyInfo** encodings of
 ML-DSA, ML-KEM and SLH-DSA keys.
 
@@ -114,6 +114,16 @@ has to stay trustworthy for decades — firmware, root certificates, archives �
 and why it is slow and its signatures are large. `slh_dsa` is all twelve of
 FIPS 205's parameter sets and HashSLH-DSA, with RFC 9909's key encodings
 [33].
+
+LMS and its multi-tree form HSS [34] are the other standardized hash-based
+signatures, and the ones already in hardware: firmware and boot loaders are
+signed with them today, and CNSA 2.0 names them for exactly that. They are
+*stateful* — every signature spends one of a tree's one-time keys, and
+spending one twice breaks the key — which is why NIST SP 800-208 [35]
+requires the signing to happen inside a hardware module. So `lms` is a
+**verifier only**, for every parameter set RFC 8554 and RFC 9858 [36]
+define, with RFC 9802's public key encoding [37];
+`docs/adr/0002-lms-verify-only.md` has the reasoning.
 
 ## What it does promise
 
@@ -236,6 +246,10 @@ Ryzen 7 5800X, which has the SHA extensions, built ReleaseFast, it gave:
 The SHAKE sets are four to five times slower than the SHA2 ones here because
 this CPU computes SHA-256 in hardware and Keccak in software.
 
+**The LMS verifier has nothing to keep secret.** It reads only a public key,
+a signature and a message, so it is not written to be constant-time and is not
+measured.
+
 ## What is here
 
 | | |
@@ -263,6 +277,9 @@ this CPU computes SHA-256 in hardware and Keccak in software.
 | `slh_dsa.SLHDSA_SHA2_128s` … `SLHDSA_SHAKE_256f` | FIPS 205 SLH-DSA [32], all twelve parameter sets, SHA2 and SHAKE at 128, 192 and 256 bits, small (`s`) or fast (`f`). Shaped like `std.crypto.sign.mldsa`: `KeyPair.generate` and `generateDeterministic`, `sign` and `signWithContext`, `Signature.verify` and a streaming `verifier`. Pure SLH-DSA signs a slice rather than a stream, because it reads the message twice; see `docs/adr/0004-slh-dsa-one-shot-signer.md`. The keys read and write themselves as RFC 9909 DER and PEM [33]. Checked against NIST's ACVP vectors [28] and OpenSSL [13]. |
 | `slh_dsa.HashSLHDSA(Params, Hash)` | FIPS 205 HashSLH-DSA, over any of the twelve digests FIPS 205 approves, with the same API as `hash_mldsa`: streaming on both sides, so it is the one to use for a message too large to hold. |
 | `pq_keys.slhdsa_sha2_128s` …, `pq_keys.hash_slhdsa_sha2_128s_with_sha256` … | RFC 9909's encodings of an SLH-DSA key under its parameter set's pure OID, and under the OID that binds it to HashSLH-DSA with one digest; RFC 9909 forbids using a key under one for signatures of the other. The private key is FIPS 205's raw 4n bytes, since SLH-DSA has no shorter seed form. |
+| `lms.verify`, `lms.Verifier`, `lms.PublicKey` | RFC 8554 HSS signature verification [34], one to eight levels, over every parameter set RFC 8554 and RFC 9858 [36] define: SHA-256, SHA-256/192, SHAKE256/256 and SHAKE256/192, tree heights 5 to 25, Winternitz 1, 2, 4 and 8. Keys and signatures are taken as the bytes they arrive as; the verifier streams the message, and refuses a broken chain of trees before reading any of it. A tree and its one-time signatures on different hashes is refused. **No signer**, by design. `PublicKey` reads and writes RFC 9802's SubjectPublicKeyInfo [37]. |
+| `lms.verifyLms`, `lms.LmsPublicKey` | The same for a bare LMS tree, without HSS's framing. |
+| `pq_keys.hss` | RFC 9802's SubjectPublicKeyInfo for HSS public keys, under `id-alg-hss-lms-hashsig`, with the buffer lengths. |
 | `ff` | `std.crypto.ff` with one function put right — the only thing here that corrects the standard library rather than adding to it. See below. |
 
 ### The carried patches
@@ -551,6 +568,19 @@ pure and pre-hash, and check each verifies, streamed in two parts, and does
 not verify as the other; and flip bytes in a real signature, which must be
 refused.
 
+The LMS verifier is checked against every test case in RFC 8554 Appendix F
+and RFC 9858 Appendix A — two-level HSS over SHA-256, and single trees over
+SHA-256/192, SHAKE256/192 and SHAKE256/256 at heights 5 and 20 — and NIST's
+ACVP LMS verification vectors [28], valid and altered. Each RFC signature must
+verify, streamed and whole, and must be refused with a bit flipped in its
+message or anywhere in it, one byte short, one byte long, or claiming the
+wrong number of levels. RFC 9802's example certificate is the end-to-end
+check: its key is read from its SubjectPublicKeyInfo and written back byte
+for byte, and its own HSS signature over its TBSCertificate verifies with
+that key. Its fuzz targets give any bytes as a key and as a signature, which
+must be taken apart without reading past them and refused, and change bytes
+anywhere in RFC 8554's two-level signature, which must be refused.
+
 The XChaCha20 box gets a target of its own, and two of its three properties are
 things no vector can say. Its construction has a seam in the middle — the first
 32 bytes of the message ride in the block that also carries the Poly1305 key, and
@@ -733,6 +763,25 @@ $ nix develop -c zig build docs-serve   # http://127.0.0.1:8000
     (SLH-DSA)*, RFC 9909, December 2025.
     <https://www.rfc-editor.org/info/rfc9909>. The OIDs, the key encodings,
     and the example key in Appendix C.
+34. David McGrew, Michael Curcio and Scott Fluhrer, *Leighton-Micali
+    Hash-Based Signatures*, RFC 8554, April 2019.
+    <https://www.rfc-editor.org/info/rfc8554>. LM-OTS, LMS and HSS, the
+    algorithms `lms.zig` verifies by, and the test cases in Appendix F.
+35. David A. Cooper, Daniel C. Apon, Quynh H. Dang, Michael S. Davidson,
+    Morris J. Dworkin and Carl A. Miller, *Recommendation for Stateful
+    Hash-Based Signature Schemes*, NIST Special Publication 800-208, October
+    2020. <https://doi.org/10.6028/NIST.SP.800-208>. The parameter sets
+    beyond RFC 8554's, and the requirement that signing happen in hardware.
+36. Scott Fluhrer and Quynh Dang, *Additional Parameter Sets for HSS/LMS
+    Hash-Based Signatures*, RFC 9858, October 2025.
+    <https://www.rfc-editor.org/info/rfc9858>. SP 800-208's SHA-256/192,
+    SHAKE256/256 and SHAKE256/192 parameter sets as IETF type codes, and the
+    test cases in Appendix A.
+37. Daniel Van Geest, Kaveh Bashiri, Scott Fluhrer, Stefan-Lukas Gazdag and
+    Stavros Kousidis, *Use of the HSS and XMSS Hash-Based Signature
+    Algorithms in Internet X.509 Public Key Infrastructure*, RFC 9802, June
+    2025. <https://www.rfc-editor.org/info/rfc9802>. The OID, the
+    SubjectPublicKeyInfo, and the self-signed HSS certificate in Appendix C.
 
 ## Licence
 

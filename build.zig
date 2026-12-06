@@ -50,14 +50,20 @@ pub fn build(b: *std.Build) void {
     // Tests against vectors that are files in `tests/`, and so outside the
     // library module's reach: HashML-DSA against NIST's ACVP vectors, and the
     // post-quantum key encodings against the RFCs' example keys and
-    // OpenSSL's.
-    for ([_][]const u8{ "tests/hash_mldsa.zig", "tests/pq_keys.zig" }) |path| {
+    // OpenSSL's, and the LMS verifier against the RFCs' test cases and
+    // NIST's.
+    for ([_][]const u8{ "tests/hash_mldsa.zig", "tests/pq_keys.zig", "tests/lms.zig" }) |path| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(path),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "std_crypto_ext", .module = mod }},
+                .imports = &.{
+                    .{ .name = "std_crypto_ext", .module = mod },
+                    // For pulling a certificate apart, in tests/lms.zig.
+                    .{ .name = "der", .module = encodings.der },
+                    .{ .name = "pem", .module = encodings.pem },
+                },
             }),
         })).step);
     }

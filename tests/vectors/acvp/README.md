@@ -98,3 +98,17 @@ $ jq -c '[.testGroups[] | . as $g | .tests[]
   | map(min_by((.signature | length) * 1000000 + (.message | length)))' \
   SLH-DSA-sigVer-FIPS205/internalProjection.json > slh-dsa-sigver.json
 ```
+
+## `lms-sigver.json`
+
+Changed on 2026-12-05 from `gen-val/json-files/LMS-sigVer-1.0/internalProjection.json`
+and `LMS-sigVer-SP800-208/internalProjection.json`: every test of both, each
+flattened into one object carrying its group's modes and public key, and the
+file's `revision` as `source`.
+
+```console
+$ jq -c -s '[.[] as $f | $f.testGroups[] | . as $g | .tests[]
+    | {source: ($f.revision // ""), group: $g.tgId, lmsMode: $g.lmsMode, lmOtsMode: $g.lmOtsMode,
+       publicKey: $g.publicKey, tcId, message, signature, testPassed, reason}]' \
+  LMS-sigVer-1.0/internalProjection.json LMS-sigVer-SP800-208/internalProjection.json > lms-sigver.json
+```

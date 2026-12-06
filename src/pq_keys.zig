@@ -74,6 +74,7 @@ const Io = std.Io;
 const der = @import("der");
 const pem = @import("pem");
 const slh_dsa = @import("slh_dsa.zig");
+const lms = @import("lms.zig");
 
 /// What can go wrong reading a key out of bytes somebody else wrote.
 pub const ParseError = error{
@@ -220,6 +221,52 @@ pub fn SlhKeys(comptime S: type, comptime arc: u8) type {
         }
     };
 }
+
+/// RFC 9802's encoding of an HSS public key: SubjectPublicKeyInfo under
+/// `id-alg-hss-lms-hashsig` (1.2.840.113549.1.9.16.3.17), the raw HSS key
+/// in the BIT STRING. A single LMS tree is HSS with one level. There is no
+/// private key encoding, because `lms` has no private key: see
+/// `docs/adr/0002-lms-verify-only.md`.
+pub const hss = struct {
+    const oid = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x03, 0x11 };
+
+    pub const PublicKey = lms.PublicKey;
+
+    /// A buffer this long holds any HSS SubjectPublicKeyInfo, for
+    /// `publicKeyFromPem` and `writePublicKeyDer`.
+    pub const max_public_key_der_length = spkiLength(oid.len, lms.max_public_key_length);
+    pub const max_public_key_pem_length = pem.encodedLength(public_label, max_public_key_der_length);
+
+    /// The length of the DER `writePublicKeyDer` writes for this key, which
+    /// depends on the key's hash length.
+    pub fn publicKeyDerLength(public_key: PublicKey) usize {
+        return spkiLength(oid.len, public_key.encodedLength());
+    }
+
+    pub fn publicKeyFromDer(bytes: []const u8) ParseError!PublicKey {
+        const key = try parseSpki(bytes, &oid);
+        return PublicKey.fromBytes(key) catch |err| switch (err) {
+            error.InvalidEncoding => error.InvalidKey,
+            error.UnsupportedKeyType => error.UnsupportedKeyType,
+        };
+    }
+
+    pub fn publicKeyFromPem(der_buf: []u8, text: []const u8) PemError!PublicKey {
+        return publicKeyFromDer(try pem.decode(der_buf, text, &.{public_label}));
+    }
+
+    pub fn writePublicKeyDer(w: *Io.Writer, public_key: PublicKey) Io.Writer.Error!void {
+        var buf: [lms.max_public_key_length]u8 = undefined;
+        try writeSpki(w, &oid, public_key.toBytes(&buf));
+    }
+
+    pub fn writePublicKeyPem(w: *Io.Writer, public_key: PublicKey) Io.Writer.Error!void {
+        var buf: [max_public_key_der_length]u8 = undefined;
+        var dw: Io.Writer = .fixed(&buf);
+        writePublicKeyDer(&dw, public_key) catch unreachable;
+        try pem.encode(w, public_label, dw.buffered());
+    }
+};
 
 /// RFC 9881's encodings for one ML-DSA parameter set.
 fn MlDsaKeys(comptime M: type, comptime arc: u8) type {

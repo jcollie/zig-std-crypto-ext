@@ -42,3 +42,11 @@ path = ["tests/vectors/openssl/*.sig", "tests/vectors/openssl/*.txt"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
 SPDX-License-Identifier = "MIT"
+
+# Test cases from RFC 8554 Appendix F and RFC 9858 Appendix A, transcribed
+# from the RFC text into JSON, and RFC 9802's example HSS certificate.
+[[annotations]]
+path = ["tests/vectors/lms/*.json", "tests/vectors/rfc9802/*.pem"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "IETF Trust and the persons identified as the document authors"
+SPDX-License-Identifier = "BSD-3-Clause"

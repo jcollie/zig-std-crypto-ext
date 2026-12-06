@@ -37,6 +37,7 @@ const pem = @import("pem");
 const hash_mldsa = des.hash_mldsa;
 const pq_keys = des.pq_keys;
 const slh_dsa = des.slh_dsa;
+const lms = des.lms;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
@@ -912,6 +913,87 @@ const slh_seeds = [_][]const u8{
         "\x00\x00\x00\x00\x00\x00\x00\x00",
 };
 
+// -- LMS and HSS --------------------------------------------------------------------
+//
+// A verifier and nothing else, so the properties are the verifier's: any
+// bytes as a key and a signature are taken apart without reading past them
+// and are refused, and a real two-level HSS signature with bytes changed
+// anywhere -- counts, type codes, the inner tree's public key -- is refused.
+
+/// RFC 8554 Appendix F test case 1: two levels, SHA-256, H5 and W8.
+const Hss = struct { pk: lms.PublicKey, msg: []const u8, sig: []const u8 };
+var hss_storage: [8192]u8 = undefined;
+var hss_case: ?Hss = null;
+
+fn hssCase() Hss {
+    if (hss_case) |c| return c;
+    var fba: std.heap.FixedBufferAllocator = .init(&hss_storage);
+    const Case = struct { name: []const u8, public_key: []const u8, message: []const u8, signature: []const u8 };
+    const parsed = std.json.parseFromSliceLeaky([]Case, fba.allocator(), @embedFile("vectors/lms/rfc-test-cases.json"), .{}) catch unreachable;
+    const c = parsed[0];
+    var bytes = fba.allocator().alloc(u8, (c.public_key.len + c.message.len + c.signature.len) / 2) catch unreachable;
+    const pk = std.fmt.hexToBytes(bytes, c.public_key) catch unreachable;
+    const msg = std.fmt.hexToBytes(bytes[pk.len..], c.message) catch unreachable;
+    const sig = std.fmt.hexToBytes(bytes[pk.len + msg.len ..], c.signature) catch unreachable;
+    hss_case = .{ .pk = lms.PublicKey.fromBytes(pk) catch unreachable, .msg = msg, .sig = sig };
+    return hss_case.?;
+}
+
+/// Any bytes as a public key, and any bytes as a signature against a real
+/// key: parsed without fault, and never accepted.
+fn fuzzLmsParse(_: void, smith: *Smith) !void {
+    var key_buf: [128]u8 = undefined;
+    var sig_buf: [4096]u8 = undefined;
+    const key = key_buf[0..smith.slice(&key_buf)];
+    const sig = sig_buf[0..smith.slice(&sig_buf)];
+    if (lms.PublicKey.fromBytes(key)) |pk| {
+        try testing.expectError(error.SignatureVerificationFailed, lms.verify(sig, "m", pk));
+    } else |_| {}
+    if (lms.LmsPublicKey.fromBytes(key)) |pk| {
+        try testing.expectError(error.SignatureVerificationFailed, lms.verifyLms(sig, "m", pk));
+    } else |_| {}
+    const c = hssCase();
+    try testing.expectError(error.SignatureVerificationFailed, lms.verify(sig, c.msg, c.pk));
+}
+
+test "fuzz lms parsing" {
+    for (lms_seeds) |seed| try Driven(fuzzLmsParse).run(seed);
+    try testing.fuzz({}, fuzzLmsParse, .{});
+}
+
+/// RFC 8554's two-level signature with bytes changed must be refused.
+fn fuzzLmsForge(_: void, smith: *Smith) !void {
+    const c = hssCase();
+    var forged: [4096]u8 = undefined;
+    const sig = forged[0..c.sig.len];
+    @memcpy(sig, c.sig);
+    for (0..4) |_| {
+        const at = smith.valueRangeAtMost(u16, 0, @intCast(sig.len - 1));
+        sig[at] ^= smith.valueRangeAtMost(u8, 1, 255);
+    }
+    if (std.mem.eql(u8, sig, c.sig)) sig[sig.len - 1] ^= 1;
+    try testing.expectError(error.SignatureVerificationFailed, lms.verify(sig, c.msg, c.pk));
+}
+
+test "fuzz lms forgery" {
+    // The unaltered signature verifies, or the forgeries prove nothing.
+    const c = hssCase();
+    try lms.verify(c.sig, c.msg, c.pk);
+    for (lms_seeds) |seed| try Driven(fuzzLmsForge).run(seed);
+    try testing.fuzz({}, fuzzLmsForge, .{});
+}
+
+/// A length and an HSS public key of one SHA-256 level, then a length and a
+/// signature header claiming one level.
+const lms_seeds = [_][]const u8{
+    "",
+    "\x3c\x00\x00\x00" ++ "\x00\x00\x00\x01\x00\x00\x00\x05\x00\x00\x00\x04" ++ "I" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x0c\x00\x00\x00" ++ "\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x04",
+};
+
 // -- post-quantum key encodings --------------------------------------------------
 //
 // One ML-DSA and one ML-KEM parameter set: the encodings are generic over
@@ -971,6 +1053,14 @@ fn pqPublicProperty(input: []const u8) !void {
     try pqPublicOne(pq_keys.mldsa44, input);
     try pqPublicOne(pq_keys.mlkem512, input);
     try pqPublicOne(pq_keys.slhdsa_sha2_128s, input);
+    // HSS keys vary in length with their hash, so the canonical check is
+    // written out rather than going through `pqPublicOne`.
+    if (pq_keys.hss.publicKeyFromDer(input)) |pk| {
+        var out: [pq_keys.hss.max_public_key_der_length]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        try pq_keys.hss.writePublicKeyDer(&w, pk);
+        try testing.expectEqualSlices(u8, input, w.buffered());
+    } else |_| {}
 }
 
 fn pqPublicOne(comptime keys: type, input: []const u8) !void {
@@ -1313,6 +1403,18 @@ pub const all = [_]Target{
         .name = "slh-forge",
         .run = Driven(fuzzSlhForge).run,
         .corpus = &slh_seeds,
+        .content_max = 64,
+    },
+    .{
+        .name = "lms-parse",
+        .run = Driven(fuzzLmsParse).run,
+        .corpus = &lms_seeds,
+        .content_max = 4096,
+    },
+    .{
+        .name = "lms-forge",
+        .run = Driven(fuzzLmsForge).run,
+        .corpus = &lms_seeds,
         .content_max = 64,
     },
     .{
