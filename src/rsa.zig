@@ -88,7 +88,11 @@ const crypto = std.crypto;
 /// its exponent buffer by the type's width rather than the modulus's, is not
 /// reachable from the code here, but a library that carries the fix should
 /// be the first to use it.
+// Not `der`: the tests below name their DER buffers that, and Zig does not
+// allow a local to shadow a file-level name.
+const asn1 = @import("der");
 const ff = @import("ff.zig");
+const pem = @import("pem");
 const testing = std.testing;
 
 /// The largest modulus this implementation will accept, in bits.
@@ -142,115 +146,26 @@ pub const ParseError = error{
 };
 
 /// What can go wrong turning PEM text into DER.
-pub const PemError = ParseError || error{
-    /// No `-----BEGIN ...-----` and `-----END ...-----` pair was found, or
-    /// they do not agree, or the label is not one this module knows.
-    MalformedPem,
-    /// The base64 between the markers is not valid base64.
-    InvalidBase64,
-    /// The decoded DER is larger than the buffer given.
-    BufferTooSmall,
-};
+pub const PemError = ParseError || pem.Error;
 
 // -- DER ---------------------------------------------------------------------
 //
-// `std.crypto.Certificate.der` exists and is public, but everything it returns
-// is shaped for certificates: its errors are named `CertificateFieldHas...`,
-// which is a strange thing for a private key file to tell you about, and its
-// `Element` model hands back indices into the original buffer rather than
-// slices. What is needed here is small enough that a reader of its own is
-// clearer than a translation layer.
-//
-// This is a *strict* DER reader and not a BER one. Definite lengths only, the
-// shortest possible length encoding only, and INTEGERs in the minimal form.
-// Being strict is free -- every key this will ever see was written by OpenSSL
-// or something imitating it -- and it means malformed input is rejected at the
-// door rather than somewhere further in.
-
-const tag_integer: u8 = 0x02;
-const tag_bit_string: u8 = 0x03;
-const tag_octet_string: u8 = 0x04;
-const tag_null: u8 = 0x05;
-const tag_oid: u8 = 0x06;
-const tag_sequence: u8 = 0x30;
+// The reader is the `der` module's, imported as `asn1`. It is strict DER
+// and not BER; see there.
 
 /// `1.2.840.113549.1.1.1`, PKCS#1's `rsaEncryption`, as its DER contents.
 const oid_rsa_encryption = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 };
 
-const Der = struct {
-    buf: []const u8,
-    i: usize = 0,
-
-    fn atEnd(self: Der) bool {
-        return self.i >= self.buf.len;
-    }
-
-    /// The contents of the next element, which must carry `tag`.
-    fn take(self: *Der, tag: u8) ParseError![]const u8 {
-        if (self.i >= self.buf.len) return error.MalformedDer;
-        if (self.buf[self.i] != tag) return error.MalformedDer;
-        self.i += 1;
-        const len = try self.takeLength();
-        if (self.buf.len - self.i < len) return error.MalformedDer;
-        defer self.i += len;
-        return self.buf[self.i..][0..len];
-    }
-
-    /// A whole element as a nested reader, for a SEQUENCE whose contents are
-    /// then read in turn.
-    fn takeSeq(self: *Der) ParseError!Der {
-        return .{ .buf = try self.take(tag_sequence) };
-    }
-
-    fn takeLength(self: *Der) ParseError!usize {
-        if (self.i >= self.buf.len) return error.MalformedDer;
-        const first = self.buf[self.i];
-        self.i += 1;
-        if (first < 0x80) return first;
-        const n = first & 0x7f;
-        // 0x80 is BER's indefinite length, which DER forbids; and a length
-        // needing more bytes than a `usize` has is not a key, it is an attack
-        // on this parser.
-        if (n == 0 or n > @sizeOf(usize)) return error.MalformedDer;
-        if (self.buf.len - self.i < n) return error.MalformedDer;
-        const bytes = self.buf[self.i..][0..n];
-        self.i += n;
-        // DER requires the shortest encoding: no leading zero byte, and
-        // nothing below 0x80 that could have been written in one byte.
-        if (bytes[0] == 0) return error.MalformedDer;
-        var len: usize = 0;
-        for (bytes) |b| len = (len << 8) | b;
-        if (len < 0x80) return error.MalformedDer;
-        return len;
-    }
-
-    /// A non-negative INTEGER's value, with the sign byte removed.
-    ///
-    /// DER writes integers two's-complement and big-endian, so a value whose
-    /// top bit is set gains a leading zero to keep it positive. Every RSA
-    /// component is positive, so that byte is noise here and is stripped --
-    /// but only where it is legitimately there, since a leading zero in front
-    /// of a byte that did not need one is a non-minimal encoding.
-    fn takeInteger(self: *Der) ParseError![]const u8 {
-        const raw = try self.take(tag_integer);
-        if (raw.len == 0) return error.MalformedDer;
-        if (raw[0] & 0x80 != 0) return error.MalformedDer; // negative
-        if (raw.len == 1) return raw; // possibly zero; the caller will reject it
-        if (raw[0] == 0 and raw[1] & 0x80 == 0) return error.MalformedDer;
-        return if (raw[0] == 0) raw[1..] else raw;
-    }
-
-    /// Checks for the `AlgorithmIdentifier` of an RSA key: the
-    /// `rsaEncryption` OID, and the explicit NULL that PKCS#1 requires after
-    /// it. Some writers omit the NULL, so it is accepted either way.
-    fn takeRsaAlgorithmIdentifier(self: *Der) ParseError!void {
-        var alg = try self.takeSeq();
-        const oid = try alg.take(tag_oid);
-        if (!std.mem.eql(u8, oid, &oid_rsa_encryption)) return error.UnsupportedKeyType;
-        if (!alg.atEnd()) _ = try alg.take(tag_null);
-        if (!alg.atEnd()) return error.MalformedDer;
-    }
-};
+/// Checks for the `AlgorithmIdentifier` of an RSA key: the `rsaEncryption`
+/// OID, and the explicit NULL that PKCS#1 requires after it. Some writers
+/// omit the NULL, so it is accepted either way.
+fn takeRsaAlgorithmIdentifier(r: *asn1.Reader) ParseError!void {
+    var alg = try r.takeSequence();
+    const oid = try alg.take(asn1.tag.oid);
+    if (!std.mem.eql(u8, oid, &oid_rsa_encryption)) return error.UnsupportedKeyType;
+    if (!alg.atEnd()) try alg.takeNull();
+    try alg.finish();
+}
 
 // -- keys --------------------------------------------------------------------
 
@@ -295,10 +210,10 @@ pub const PublicKey = struct {
     /// A public key from a PKCS#1 `RSAPublicKey`: `SEQUENCE { modulus
     /// INTEGER, publicExponent INTEGER }`.
     pub fn fromPkcs1Der(bytes: []const u8) ParseError!PublicKey {
-        var outer: Der = .{ .buf = bytes };
-        var seq = try outer.takeSeq();
-        const modulus = try seq.takeInteger();
-        const exponent = try seq.takeInteger();
+        var outer: asn1.Reader = .init(bytes);
+        var seq = try outer.takeSequence();
+        const modulus = try seq.takeUnsignedInteger();
+        const exponent = try seq.takeUnsignedInteger();
         if (!seq.atEnd() or !outer.atEnd()) return error.MalformedDer;
         return fromBytes(modulus, exponent);
     }
@@ -306,15 +221,12 @@ pub const PublicKey = struct {
     /// A public key from an X.509 `SubjectPublicKeyInfo`, which is what
     /// `-----BEGIN PUBLIC KEY-----` holds and what most protocols carry.
     pub fn fromSpkiDer(bytes: []const u8) ParseError!PublicKey {
-        var outer: Der = .{ .buf = bytes };
-        var seq = try outer.takeSeq();
-        try seq.takeRsaAlgorithmIdentifier();
-        const bit_string = try seq.take(tag_bit_string);
+        var outer: asn1.Reader = .init(bytes);
+        var seq = try outer.takeSequence();
+        try takeRsaAlgorithmIdentifier(&seq);
+        const bit_string = try seq.takeBitString();
         if (!seq.atEnd() or !outer.atEnd()) return error.MalformedDer;
-        // A BIT STRING's first content byte counts the unused bits in its last
-        // byte. Anything DER-wrapped in one is a whole number of bytes.
-        if (bit_string.len < 1 or bit_string[0] != 0) return error.MalformedDer;
-        return fromPkcs1Der(bit_string[1..]);
+        return fromPkcs1Der(bit_string);
     }
 
     /// A public key from DER in either shape, chosen by looking at it.
@@ -327,12 +239,11 @@ pub const PublicKey = struct {
     /// `SubjectPublicKeyInfo` but bare `RSAPublicKey` is found in the wild --
     /// so a reader usually has to accept both.
     pub fn fromDer(bytes: []const u8) ParseError!PublicKey {
-        var probe: Der = .{ .buf = bytes };
-        const seq = try probe.takeSeq();
-        if (seq.buf.len == 0) return error.MalformedDer;
-        return switch (seq.buf[0]) {
-            tag_integer => fromPkcs1Der(bytes),
-            tag_sequence => fromSpkiDer(bytes),
+        var probe: asn1.Reader = .init(bytes);
+        const seq = try probe.takeSequence();
+        return switch (seq.peek() orelse return error.MalformedDer) {
+            asn1.tag.integer => fromPkcs1Der(bytes),
+            asn1.tag.sequence => fromSpkiDer(bytes),
             else => error.MalformedDer,
         };
     }
@@ -411,28 +322,28 @@ pub const SecretKey = struct {
     /// key four times cheaper than signing with one built from `n`, `d` and
     /// `e` alone.
     pub fn fromPkcs1Der(bytes: []const u8) ParseError!SecretKey {
-        var outer: Der = .{ .buf = bytes };
-        var seq = try outer.takeSeq();
+        var outer: asn1.Reader = .init(bytes);
+        var seq = try outer.takeSequence();
 
         // Version: 0 for a two-prime key, 1 for a multi-prime one. Multi-prime
         // keys are rejected rather than ignored -- the extra primes change
         // nothing about n, d and e, so this *could* sign with one, but a key
         // shape this has never been tested against is not one to guess at.
-        const version = try seq.takeInteger();
+        const version = try seq.takeUnsignedInteger();
         if (version.len != 1 or version[0] != 0) return error.UnsupportedKeyType;
 
-        const modulus = try seq.takeInteger();
-        const public_exponent = try seq.takeInteger();
-        const private_exponent = try seq.takeInteger();
+        const modulus = try seq.takeUnsignedInteger();
+        const public_exponent = try seq.takeUnsignedInteger();
+        const private_exponent = try seq.takeUnsignedInteger();
         // prime1, prime2, exponent1, exponent2, coefficient -- the second
         // representation of §3.2, which is what makes signing four times
         // cheaper. A truncated key fails here rather than being used as if
         // whole, which is why they were read even when they were dropped.
-        const prime1 = try seq.takeInteger();
-        const prime2 = try seq.takeInteger();
-        const exponent1 = try seq.takeInteger();
-        const exponent2 = try seq.takeInteger();
-        const coefficient = try seq.takeInteger();
+        const prime1 = try seq.takeUnsignedInteger();
+        const prime2 = try seq.takeUnsignedInteger();
+        const exponent1 = try seq.takeUnsignedInteger();
+        const exponent2 = try seq.takeUnsignedInteger();
+        const coefficient = try seq.takeUnsignedInteger();
         // And nothing after them. A version-0 key has exactly nine fields,
         // so anything more is either a multi-prime key that lied about its
         // version or bytes that are not part of the key at all.
@@ -481,14 +392,14 @@ pub const SecretKey = struct {
     /// `-----BEGIN PRIVATE KEY-----` holds and what OpenSSL has written by
     /// default since 3.0.
     pub fn fromPkcs8Der(bytes: []const u8) ParseError!SecretKey {
-        var outer: Der = .{ .buf = bytes };
-        var seq = try outer.takeSeq();
+        var outer: asn1.Reader = .init(bytes);
+        var seq = try outer.takeSequence();
 
-        const version = try seq.takeInteger();
+        const version = try seq.takeUnsignedInteger();
         if (version.len != 1 or version[0] != 0) return error.UnsupportedKeyType;
 
-        try seq.takeRsaAlgorithmIdentifier();
-        const inner = try seq.take(tag_octet_string);
+        try takeRsaAlgorithmIdentifier(&seq);
+        const inner = try seq.take(asn1.tag.octet_string);
         // The `PrivateKeyInfo` may go on -- optional attributes, and in
         // version 1 the public key -- so the inner sequence is not required
         // to end here. The outer one is: bytes after it belong to nothing.
@@ -503,13 +414,12 @@ pub const SecretKey = struct {
     /// is what comes next: PKCS#1 has the modulus, another INTEGER, where
     /// PKCS#8 has the algorithm identifier, a SEQUENCE.
     pub fn fromDer(bytes: []const u8) ParseError!SecretKey {
-        var probe: Der = .{ .buf = bytes };
-        var seq = try probe.takeSeq();
-        _ = try seq.takeInteger();
-        if (seq.atEnd()) return error.MalformedDer;
-        return switch (seq.buf[seq.i]) {
-            tag_integer => fromPkcs1Der(bytes),
-            tag_sequence => fromPkcs8Der(bytes),
+        var probe: asn1.Reader = .init(bytes);
+        var seq = try probe.takeSequence();
+        _ = try seq.takeUnsignedInteger();
+        return switch (seq.peek() orelse return error.MalformedDer) {
+            asn1.tag.integer => fromPkcs1Der(bytes),
+            asn1.tag.sequence => fromPkcs8Der(bytes),
             else => error.MalformedDer,
         };
     }
@@ -672,56 +582,7 @@ pub const SecretKey = struct {
 
 // -- PEM ---------------------------------------------------------------------
 
-/// Decodes the base64 body of a PEM block into `out`, returning the DER.
-///
-/// `labels` is the set of labels accepted after `BEGIN`; the `END` marker must
-/// carry the same one. Anything before the `BEGIN` line is ignored, which is
-/// what lets this read a file OpenSSL has written a human-readable dump of the
-/// key into above the block.
-fn pemDecode(out: []u8, text: []const u8, labels: []const []const u8) PemError![]u8 {
-    const begin_prefix = "-----BEGIN ";
-    const end_prefix = "-----END ";
-    const marker_suffix = "-----";
-
-    const begin = std.mem.indexOf(u8, text, begin_prefix) orelse return error.MalformedPem;
-    const label_start = begin + begin_prefix.len;
-    const label_end = std.mem.indexOfPos(u8, text, label_start, marker_suffix) orelse
-        return error.MalformedPem;
-    const label = text[label_start..label_end];
-
-    for (labels) |candidate| {
-        if (std.mem.eql(u8, label, candidate)) break;
-    } else return error.MalformedPem;
-
-    const body_start = label_end + marker_suffix.len;
-    const end = std.mem.indexOfPos(u8, text, body_start, end_prefix) orelse
-        return error.MalformedPem;
-    // The END marker has to name the same thing the BEGIN marker did, and
-    // then close, otherwise this is two overlapping blocks rather than one --
-    // or a line that merely begins the way an END line does.
-    const end_marker = end + end_prefix.len;
-    if (end_marker + label.len + marker_suffix.len > text.len) return error.MalformedPem;
-    if (!std.mem.eql(u8, text[end_marker..][0..label.len], label)) return error.MalformedPem;
-    if (!std.mem.eql(u8, text[end_marker + label.len ..][0..marker_suffix.len], marker_suffix)) {
-        return error.MalformedPem;
-    }
-
-    // The base64 is wrapped at 64 columns and the line endings may be CRLF,
-    // since a key is as likely to have come through a mail message as off a
-    // disk. The decoder is told to step over both rather than the text being
-    // repacked first, and that is not a shortcut: repacking the base64 into
-    // `out` before decoding it there means `out` has to hold the base64, a
-    // third longer than the DER, and a buffer sized for the DER -- which is
-    // what `max_secret_key_der` promises to be -- is then too small for a
-    // 4096-bit key. Decoding straight from the text also means nothing is
-    // ever decoded over itself.
-    const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
-    const der_len = decoder.decode(out, text[body_start..end]) catch |err| switch (err) {
-        error.NoSpaceLeft => return error.BufferTooSmall,
-        error.InvalidCharacter, error.InvalidPadding => return error.InvalidBase64,
-    };
-    return out[0..der_len];
-}
+const pemDecode = pem.decode;
 
 // -- PKCS#1 v1.5 signatures --------------------------------------------------
 

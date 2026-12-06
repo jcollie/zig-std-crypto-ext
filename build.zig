@@ -21,11 +21,14 @@ pub fn build(b: *std.Build) void {
         // which is the build in which its constant-time claim has to hold.
         .optimize = optimize,
     });
+    const encodings = addEncodings(b, mod);
 
     // A test executable covers one module, so each needs its own. Missing one
     // out would not fail: its tests would simply never run.
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = encodings.der })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = encodings.pem })).step);
 
     // CPace against the draft's own test vectors, from the CFRG's repository
     // for it: a lazy dependency, fetched for these tests and never for
@@ -67,6 +70,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "std_crypto_ext", .module = mod }},
     });
+    // The DER and PEM code is private to the library, and reached here as the
+    // library's own modules rather than exported for the fuzz targets' sake.
+    fuzz_mod.addImport("der", encodings.der);
+    fuzz_mod.addImport("pem", encodings.pem);
     // Zig's fuzzer takes one test at a time and keeps a coverage file per
     // test, so naming a target is what you want when a finding is being
     // chased: `zig build fuzz --fuzz -Dfuzz-filter=cfb`.
@@ -132,6 +139,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = .ReleaseFast,
     });
+    _ = addEncodings(b, timing_des);
     const timing = b.addExecutable(.{
         .name = "zig-std-crypto-ext-timing",
         .root_module = b.createModule(.{
@@ -201,4 +209,28 @@ pub fn build(b: *std.Build) void {
         b.addTest(.{ .root_module = docs_server.root_module }),
     ).step);
     check_step.dependOn(&docs_server.step);
+}
+
+/// The DER reader and writer, and PEM, as modules of their own imported by
+/// the library: private to it, since they are not exported, but reachable
+/// by the fuzz targets, which a file inside the library's module would not
+/// be -- Zig lets a file belong to only one module. Built for the target and
+/// optimisation of the library they are given to.
+fn addEncodings(b: *std.Build, lib: *std.Build.Module) struct {
+    der: *std.Build.Module,
+    pem: *std.Build.Module,
+} {
+    const der = b.createModule(.{
+        .root_source_file = b.path("src/der.zig"),
+        .target = lib.resolved_target,
+        .optimize = lib.optimize,
+    });
+    const pem = b.createModule(.{
+        .root_source_file = b.path("src/pem.zig"),
+        .target = lib.resolved_target,
+        .optimize = lib.optimize,
+    });
+    lib.addImport("der", der);
+    lib.addImport("pem", pem);
+    return .{ .der = der, .pem = pem };
 }

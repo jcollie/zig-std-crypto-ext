@@ -32,6 +32,8 @@ const Aes128 = std.crypto.core.aes.Aes128;
 const Aes192 = des.Aes192;
 const AesEncryptCtx = std.crypto.core.aes.AesEncryptCtx;
 const rsa = des.rsa;
+const der = @import("der");
+const pem = @import("pem");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
@@ -599,6 +601,144 @@ const key_seeds = [_][]const u8{
     &oversized_public_key_der,
 };
 
+// -- DER and PEM ----------------------------------------------------------------
+//
+// Every key format this library reads or writes goes through `der.zig` and
+// `pem.zig`, so they get targets of their own rather than only being reached
+// through RSA's parsers, which stop at the first element that is not an RSA
+// key.
+
+/// The reader on arbitrary bytes. Beyond not crashing, the property is that
+/// strict DER is canonical: every element the reader accepts, the writer
+/// writes back byte for byte. A reader that accepted a non-minimal length or
+/// integer would fail it.
+fn derReadProperty(input: []const u8) !void {
+    try derWalk(input, 0);
+
+    // The typed readers, each on the start of the input, with what they
+    // accept written back the same way.
+    var buf: [2048 + 16]u8 = undefined;
+    var r: der.Reader = .init(input);
+    if (r.takeUnsignedInteger()) |v| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try der.writeUnsignedInteger(&w, v);
+        try testing.expectEqualSlices(u8, input[0..r.i], w.buffered());
+    } else |_| {}
+    r = .init(input);
+    if (r.takeBitString()) |v| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try der.writeBitString(&w, v);
+        try testing.expectEqualSlices(u8, input[0..r.i], w.buffered());
+    } else |_| {}
+    r = .init(input);
+    if (r.takeOid()) |_| {} else |_| {}
+    r = .init(input);
+    if (r.takeNull()) |_| {} else |_| {}
+}
+
+fn derWalk(input: []const u8, depth: usize) !void {
+    var r: der.Reader = .init(input);
+    while (!r.atEnd()) {
+        const start = r.i;
+        const element = r.takeAny() catch return;
+        const consumed = input[start..r.i];
+        try testing.expectEqual(der.elementLength(element.contents.len), consumed.len);
+
+        var header: [16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&header);
+        try der.writeHeader(&w, element.tag, element.contents.len);
+        try testing.expectEqualSlices(u8, consumed[0 .. consumed.len - element.contents.len], w.buffered());
+
+        // Into anything constructed, which is where a reader recurses. The
+        // bound is the caller's to set; this one is deeper than any key.
+        if (element.tag & 0x20 != 0 and depth < 32) try derWalk(element.contents, depth + 1);
+    }
+}
+
+test "fuzz der reading" {
+    var scratch: [1024]u8 = undefined;
+    try derReadProperty(unhexAlloc(&scratch, key_1024_der_hex));
+    try derReadProperty(unhexAlloc(&scratch, pub_1024_der_hex));
+    for (key_seeds) |seed| try derReadProperty(seed);
+    try testing.fuzz({}, fuzzDerRead, .{});
+}
+
+fn fuzzDerRead(_: void, smith: *Smith) !void {
+    var buffer: [2048]u8 = undefined;
+    const len = smith.slice(&buffer);
+    try derReadProperty(buffer[0..len]);
+}
+
+/// The writer on values it is handed: what it writes the reader reads back
+/// as what was written, for an element of any tag and length and for an
+/// integer of any value.
+fn fuzzDerWrite(_: void, smith: *Smith) !void {
+    var contents: [512]u8 = undefined;
+    var out: [512 + 16]u8 = undefined;
+
+    const t = smith.value(u8);
+    const len = smith.slice(&contents);
+    if (t & 0x1f != 0x1f) {
+        var w: std.Io.Writer = .fixed(&out);
+        try der.writeElement(&w, t, contents[0..len]);
+        try testing.expectEqual(der.elementLength(len), w.buffered().len);
+        var r: der.Reader = .init(w.buffered());
+        try testing.expectEqualSlices(u8, contents[0..len], try r.take(t));
+        try r.finish();
+    }
+
+    var w: std.Io.Writer = .fixed(&out);
+    try der.writeUnsignedInteger(&w, contents[0..len]);
+    try testing.expectEqual(der.elementLength(der.unsignedIntegerContentLength(contents[0..len])), w.buffered().len);
+    var r: der.Reader = .init(w.buffered());
+    const got = try r.takeUnsignedInteger();
+    try r.finish();
+    var lead: usize = 0;
+    while (lead < len and contents[lead] == 0) lead += 1;
+    const want: []const u8 = if (lead == len) "\x00" else contents[lead..len];
+    try testing.expectEqualSlices(u8, want, got);
+}
+
+test "fuzz der writing" {
+    for (der_write_seeds) |seed| try Driven(fuzzDerWrite).run(seed);
+    try testing.fuzz({}, fuzzDerWrite, .{});
+}
+
+/// PEM in both directions: the decoder on arbitrary text, and an encoding of
+/// arbitrary bytes decoding back to them.
+fn pemProperty(input: []const u8) !void {
+    var out: [2048]u8 = undefined;
+    if (pem.decode(&out, input, &.{ "PRIVATE KEY", "PUBLIC KEY" })) |d| {
+        try testing.expect(d.len <= input.len);
+    } else |_| {}
+
+    var text: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&text);
+    try pem.encode(&w, "PRIVATE KEY", input);
+    try testing.expectEqual(pem.encodedLength("PRIVATE KEY", input.len), w.buffered().len);
+    const back = try pem.decode(&out, w.buffered(), &.{"PRIVATE KEY"});
+    try testing.expectEqualSlices(u8, input, back);
+}
+
+test "fuzz pem" {
+    for (key_seeds) |seed| try pemProperty(seed);
+    try testing.fuzz({}, fuzzPem, .{});
+}
+
+fn fuzzPem(_: void, smith: *Smith) !void {
+    var buffer: [2048]u8 = undefined;
+    const len = smith.slice(&buffer);
+    try pemProperty(buffer[0..len]);
+}
+
+/// Laid out the way `fuzzDerWrite` reads them: eight bytes of tag, then a
+/// four-byte length and that many bytes of contents.
+const der_write_seeds = [_][]const u8{
+    "\x04\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00abc",
+    "\x30\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    "\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x80",
+};
+
 // -- the password primitives ---------------------------------------------------
 //
 // MD4, crypt(3) DES and versioned Argon2 exist for password hashing, and each
@@ -822,6 +962,24 @@ pub const all = [_]Target{
     .{
         .name = "key-parse",
         .run = Driven(fuzzKeyParse).run,
+        .corpus = &key_seeds,
+        .content_max = 2048,
+    },
+    .{
+        .name = "der-read",
+        .run = Driven(fuzzDerRead).run,
+        .corpus = &key_seeds,
+        .content_max = 2048,
+    },
+    .{
+        .name = "der-write",
+        .run = Driven(fuzzDerWrite).run,
+        .corpus = &der_write_seeds,
+        .content_max = 512,
+    },
+    .{
+        .name = "pem",
+        .run = Driven(fuzzPem).run,
         .corpus = &key_seeds,
         .content_max = 2048,
     },

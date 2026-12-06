@@ -378,6 +378,15 @@ inside the buffer and terminate — seeded with a real key so that mutations
 reach past the first tag. The verifier gets the strong one: every input is a
 forgery, and every one has to be refused.
 
+Beneath the key parsers, the DER reader and writer and the PEM armour that
+every key format here shares get targets of their own, with stronger
+properties than the parsers' because they make a stronger claim. The reader is
+strict DER, so DER is canonical: every element it accepts on arbitrary bytes,
+the writer writes back byte for byte, which is what a non-minimal length or
+integer slipping through would break. The writer's output reads back as what
+it was given, for any tag, length and integer. And PEM decodes its own
+encoding of any bytes back to those bytes.
+
 The XChaCha20 box gets a target of its own, and two of its three properties are
 things no vector can say. Its construction has a seam in the middle — the first
 32 bytes of the message ride in the block that also carries the Poly1305 key, and
