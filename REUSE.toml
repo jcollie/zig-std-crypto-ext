@@ -14,3 +14,19 @@ path = ["tests/vectors/acvp/*.json"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "National Institute of Standards and Technology"
 SPDX-License-Identifier = "NIST-Software"
+
+# The example keys from RFC 9881 and RFC 9935 Appendix C, unchanged. Code
+# Components of an RFC are licensed by the IETF Trust under the Revised BSD
+# License (Trust Legal Provisions, section 4).
+[[annotations]]
+path = ["tests/vectors/rfc9881/*.pem", "tests/vectors/rfc9935/*.pem"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "IETF Trust and the persons identified as the document authors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+# Keys generated with `openssl genpkey` for these tests, and nothing else.
+[[annotations]]
+path = ["tests/vectors/openssl/*.pem"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"

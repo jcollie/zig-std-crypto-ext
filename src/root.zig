@@ -89,6 +89,7 @@ pub const aes192 = @import("aes192.zig");
 /// that costs and what this does and does not promise.
 pub const rsa = @import("rsa.zig");
 pub const hash_mldsa = @import("hash_mldsa.zig");
+pub const pq_keys = @import("pq_keys.zig");
 /// HChaCha20, which `std.crypto` has and does not hand over: it is a private
 /// function inside the ChaCha implementation, reached only by
 /// `XChaCha20Poly1305`. libsodium's XChaCha20 box needs it a second time, to
@@ -152,6 +153,7 @@ test {
     _ = aes192;
     _ = rsa;
     _ = hash_mldsa;
+    _ = pq_keys;
     _ = hchacha20;
     _ = xchacha20_secretbox;
 }

@@ -47,16 +47,20 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(cpace_tests).step);
     }
 
-    // HashML-DSA against NIST's ACVP vectors, which are files in `tests/` and
-    // so outside the library module's reach.
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/hash_mldsa.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "std_crypto_ext", .module = mod }},
-        }),
-    })).step);
+    // Tests against vectors that are files in `tests/`, and so outside the
+    // library module's reach: HashML-DSA against NIST's ACVP vectors, and the
+    // post-quantum key encodings against the RFCs' example keys and
+    // OpenSSL's.
+    for ([_][]const u8{ "tests/hash_mldsa.zig", "tests/pq_keys.zig" }) |path| {
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(path),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "std_crypto_ext", .module = mod }},
+            }),
+        })).step);
+    }
 
     // The fuzz targets: what the ciphers and modes must do with keys and data
     // nobody chose.

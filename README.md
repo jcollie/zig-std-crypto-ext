@@ -10,8 +10,8 @@ The ciphers, modes, signatures and constructions `std.crypto` leaves out:
 block cipher, **RSA signing**, libsodium's **XChaCha20 secretbox and box**
 with the **HChaCha20** underneath them, the **CPace** PAKE, and the
 password-hash primitives **MD4**, **crypt(3) DES** and **Argon2 version 1.0**,
-and **HashML-DSA**, the pre-hash form of `std`'s post-quantum ML-DSA
-signatures.
+and, for `std`'s post-quantum algorithms, **HashML-DSA** and the **PKCS#8
+and SubjectPublicKeyInfo** encodings of ML-DSA and ML-KEM keys.
 
 Named for what it is rather than for its first occupant — it started as
 `zig-des`, and DES is now the smaller half of it.
@@ -99,7 +99,11 @@ does not repeat them. What `std` lacks is around their edges. Its ML-DSA signs
 only the message itself, and FIPS 204 also defines HashML-DSA [27], which
 signs a digest with the digest algorithm bound in, for a message too large to
 hold or one already hashed elsewhere. `hash_mldsa` is that, built on `std`'s
-own keys and arithmetic.
+own keys and arithmetic. And `std` reads and writes these keys only as the
+raw byte strings of FIPS 204 and FIPS 203 [29], when a key from OpenSSL, a
+certificate or a key file arrives as PKCS#8 or SubjectPublicKeyInfo inside
+PEM, as RFC 9881 [30] and RFC 9935 [31] specify. `pq_keys` is those
+encodings, for `std`'s own key types.
 
 ## What it does promise
 
@@ -173,6 +177,20 @@ rejection checks, and how many tries that takes varies with the key and the
 message, which FIPS 204 accepts because the rejected candidates reveal
 nothing.
 
+**`pq_keys` checks an expanded ML-DSA key less thoroughly than one with a
+seed.** A key with a seed is regenerated from it, and anything beside the seed
+has to match the result exactly. An ML-DSA key stored only in expanded form is
+checked by hashing the public key its `s1` and `s2` imply against the `tr` it
+carries, and by having it sign a test message that must then verify. That
+catches two of the three inconsistent keys RFC 9881 gives as examples. The
+third has a wrong `t0`, and catching it means recomputing `t = A·s1 + s2`,
+arithmetic `std` keeps private; it is read without complaint, its signature
+over the test message verifies, and a test says so. ML-KEM's expanded keys
+have no such gap: all four of RFC 9935's inconsistent examples are refused. The
+parsing branches on the DER's structure and never on the key bytes inside it,
+and the comparisons of secret material are `std.crypto.timing_safe.eql`, so
+there is nothing here for `zig build timing` to measure.
+
 ## What is here
 
 | | |
@@ -196,6 +214,7 @@ nothing.
 | `Md4` | RFC 1320 MD4 [22], in `std.crypto.hash.Md5`'s shape so that `Hmac(Md4)` works. MD4 is broken far worse than MD5. It is here because the NT password hash is MD4 over UTF-16LE, and so are the Windows cached domain credentials. |
 | `argon2.kdf` | Argon2d, Argon2i and Argon2id at **version 1.0 or 1.3**. `std.crypto.pwhash.argon2` computes only 1.3 [23]. Version 1.0 hashes, written by the reference implementation before 2016 [24], cannot be checked without it. It is `std`'s kdf vendored, with the version as a parameter, and it takes `std`'s own `Params` and `Mode`. |
 | `hash_mldsa.HashMLDSA44(Hash)`, `HashMLDSA65`, `HashMLDSA87` | FIPS 204 HashML-DSA [27]: ML-DSA over a digest of the message rather than the message, with the digest's OID bound into the signature, so it never verifies as a pure ML-DSA signature or the other way round. The keys and signatures are `std.crypto.sign.mldsa`'s own types, so one key signs both ways, and so is the lattice arithmetic; this supplies only the different prefix. `Hash` is any of the twelve digests FIPS 204 approves, from SHA-224 to SHAKE256, and anything else is a compile error. Streaming `Signer` and `Verifier`, context strings, hedged or deterministic signing, and `signDigest`/`verifyDigest` for a digest computed elsewhere. Checked against NIST's ACVP vectors [28]. |
+| `pq_keys.mldsa44`, `mldsa65`, `mldsa87`, `mlkem512`, `mlkem768`, `mlkem1024` | PKCS#8 private keys and SubjectPublicKeyInfo public keys, DER or PEM, for `std.crypto.sign.mldsa` and `std.crypto.kem.ml_kem` keys, as RFC 9881 [30] and RFC 9935 [31] have them. All three private key forms are read — seed, expanded and both — and a key that carries both, or a public key beside its private key, is refused if the parts disagree. Keys are written as the seed alone, the form both RFCs recommend and OpenSSL writes by default; `generate` keeps the seed that `std`'s own `generate` throws away, so a new key can always be stored. Checked against the RFCs' example keys, written back byte for byte, their deliberately inconsistent ones, and keys from OpenSSL [13]. |
 | `ff` | `std.crypto.ff` with one function put right — the only thing here that corrects the standard library rather than adding to it. See below. |
 
 ### The carried patches
@@ -337,6 +356,21 @@ const sig = try HashMLDSA.signWithContext(message, &kp.secret_key, null, "my pro
 try HashMLDSA.verifyWithContext(sig, message, kp.public_key, "my protocol v1");
 ```
 
+```zig
+const keys = @import("std_crypto_ext").pq_keys.mldsa65;
+
+// Read a key OpenSSL wrote, in whichever of the three forms it chose.
+var der: [keys.max_private_key_der_length]u8 = undefined;
+const private = try keys.privateKeyFromPem(&der, pem_text);
+const sig = try private.key_pair.sign(message, null);
+
+// A new key, written as its seed.
+const fresh = keys.generate(io);
+var out: [keys.private_key_pem_length]u8 = undefined;
+var w: std.Io.Writer = .fixed(&out);
+try keys.writePrivateKeyPem(&w, fresh.seed.?);
+```
+
 The contexts are shaped like `std.crypto.core.aes`'s so that they read the same
 way as the cipher next door. That is a familiarity argument and not an
 interoperability one: `std.crypto.modes.ctr` reaches into
@@ -425,6 +459,19 @@ Its fuzz targets sign any message under any context and check that the
 signature verifies, verifies the same from the digest, and fails as a pure
 signature and under another context; and flip bytes in a real signature,
 which must then be refused.
+
+The key encodings are checked against every example key in RFC 9881 and RFC
+9935 Appendix C. The seed, expanded and both forms of each must read as the
+same key with the example public key; writing the seed key and its public key
+back must reproduce the RFC's PEM byte for byte; and the deliberately
+inconsistent keys of C.4 must be refused, apart from the one ML-DSA key the
+section above says cannot be caught. Keys OpenSSL 3.5 generated in its default
+form, which carries both seed and expanded key, must read with the public key
+OpenSSL derived. The fuzz targets read arbitrary bytes as private and public
+keys, DER and PEM: a private key that is read is written back from its seed
+and read again as the same key, and a public key that is read is written back
+as exactly the bytes it came from, which strict DER and a fixed shape make the
+only correct answer.
 
 The XChaCha20 box gets a target of its own, and two of its three properties are
 things no vector can say. Its construction has a seam in the middle — the first
@@ -583,6 +630,21 @@ $ nix develop -c zig build docs-serve   # http://127.0.0.1:8000
     <https://github.com/usnistgov/ACVP-Server>. The ML-DSA signature
     generation and verification vectors in `tests/vectors/acvp/`, a subset
     whose selection `tests/vectors/acvp/README.md` describes.
+29. National Institute of Standards and Technology, *Module-Lattice-Based
+    Key-Encapsulation Mechanism Standard*, FIPS 203, 13 August 2024.
+    <https://doi.org/10.6028/NIST.FIPS.203>. The seed `d ‖ z` and the
+    layout of the decapsulation key, whose embedded encapsulation key and
+    its hash `pq_keys` checks.
+30. Jake Massimo, Panos Kampanakis, Sean Turner and Bas Westerbaan,
+    *Internet X.509 Public Key Infrastructure -- Algorithm Identifiers for the
+    Module-Lattice-Based Digital Signature Algorithm (ML-DSA)*, RFC 9881,
+    October 2025. <https://www.rfc-editor.org/info/rfc9881>. The OIDs, the
+    private key CHOICE, and the example keys in Appendix C.
+31. Sean Turner, Panos Kampanakis, Jake Massimo and Bas Westerbaan,
+    *Internet X.509 Public Key Infrastructure - Algorithm Identifiers for the
+    Module-Lattice-Based Key-Encapsulation Mechanism (ML-KEM)*, RFC 9935,
+    March 2026. <https://www.rfc-editor.org/info/rfc9935>. Likewise for
+    ML-KEM.
 
 ## Licence
 

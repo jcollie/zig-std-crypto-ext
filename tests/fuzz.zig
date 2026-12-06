@@ -35,6 +35,7 @@ const rsa = des.rsa;
 const der = @import("der");
 const pem = @import("pem");
 const hash_mldsa = des.hash_mldsa;
+const pq_keys = des.pq_keys;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
@@ -831,6 +832,107 @@ const hash_mldsa_seeds = [_][]const u8{
     "\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x2a\x00\x00\x00\x00\x00\x00\x00",
 };
 
+// -- post-quantum key encodings --------------------------------------------------
+//
+// One ML-DSA and one ML-KEM parameter set: the encodings are generic over
+// the set, and these are the cheapest of each to generate keys for.
+
+/// Private keys from bytes nobody chose, as DER and as PEM. A key that is
+/// read and has a seed is written back and read again as the same key.
+fn pqPrivateProperty(input: []const u8) !void {
+    try pqPrivateOne(pq_keys.mldsa44, input);
+    try pqPrivateOne(pq_keys.mlkem512, input);
+}
+
+fn pqPrivateOne(comptime keys: type, input: []const u8) !void {
+    var buf: [keys.max_private_key_der_length]u8 = undefined;
+    const results = [_]pq_keys.PemError!keys.PrivateKey{
+        keys.privateKeyFromDer(input),
+        keys.privateKeyFromPem(&buf, input),
+    };
+    for (results) |result| {
+        const key = result catch continue;
+        const seed = key.seed orelse continue;
+        var out: [keys.private_key_der_length]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        try keys.writePrivateKeyDer(&w, seed);
+        const again = try keys.privateKeyFromDer(&out);
+        try testing.expectEqualSlices(
+            u8,
+            &key.key_pair.secret_key.toBytes(),
+            &again.key_pair.secret_key.toBytes(),
+        );
+    }
+}
+
+/// Public keys from bytes nobody chose. Strict DER and a fixed shape make
+/// the encoding canonical, so any SubjectPublicKeyInfo that is read is
+/// written back as exactly the bytes it was read from.
+fn pqPublicProperty(input: []const u8) !void {
+    try pqPublicOne(pq_keys.mldsa44, input);
+    try pqPublicOne(pq_keys.mlkem512, input);
+}
+
+fn pqPublicOne(comptime keys: type, input: []const u8) !void {
+    if (keys.publicKeyFromDer(input)) |pk| {
+        var out: [keys.public_key_der_length]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        try keys.writePublicKeyDer(&w, pk);
+        try testing.expectEqualSlices(u8, input, w.buffered());
+    } else |_| {}
+    var buf: [keys.max_public_key_der_length]u8 = undefined;
+    if (keys.publicKeyFromPem(&buf, input)) |_| {} else |_| {}
+}
+
+/// Each seed as it is, and each PEM seed as the DER inside it, so that the
+/// DER readers start from whole keys too.
+fn forPqSeeds(comptime property: fn ([]const u8) anyerror!void) !void {
+    var buf: [8192]u8 = undefined;
+    for (pq_key_seeds) |seed| {
+        try property(seed);
+        if (pem.decode(&buf, seed, &.{ "PRIVATE KEY", "PUBLIC KEY" })) |d| try property(d) else |_| {}
+    }
+}
+
+test "fuzz pq private keys" {
+    try forPqSeeds(pqPrivateProperty);
+    try testing.fuzz({}, fuzzPqPrivate, .{});
+}
+
+fn fuzzPqPrivate(_: void, smith: *Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    try pqPrivateProperty(buffer[0..smith.slice(&buffer)]);
+}
+
+test "fuzz pq public keys" {
+    try forPqSeeds(pqPublicProperty);
+    try testing.fuzz({}, fuzzPqPublic, .{});
+}
+
+fn fuzzPqPublic(_: void, smith: *Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    try pqPublicProperty(buffer[0..smith.slice(&buffer)]);
+}
+
+/// The RFCs' example keys, as DER for the two small seed keys and as PEM
+/// for the rest, so that mutations start from something that parses.
+const pq_key_seeds = [_][]const u8{
+    "",
+    "\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x11\x04\x22\x80\x20" ++
+        "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f" ++
+        "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f",
+    "\x30\x54\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x04\x01\x04\x42\x80\x40" ++
+        "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f" ++
+        "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f" ++
+        "\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f" ++
+        "\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f",
+    @embedFile("vectors/rfc9881/ml-dsa-44-seed.pem"),
+    @embedFile("vectors/rfc9881/ml-dsa-44-both.pem"),
+    @embedFile("vectors/rfc9881/ml-dsa-44-public.pem"),
+    @embedFile("vectors/rfc9935/ml-kem-512-expanded.pem"),
+    @embedFile("vectors/rfc9935/ml-kem-512-public.pem"),
+};
+
 // -- the password primitives ---------------------------------------------------
 //
 // MD4, crypt(3) DES and versioned Argon2 exist for password hashing, and each
@@ -1086,6 +1188,18 @@ pub const all = [_]Target{
         .run = Driven(fuzzHashMldsaForge).run,
         .corpus = &hash_mldsa_seeds,
         .content_max = 64,
+    },
+    .{
+        .name = "pq-private",
+        .run = Driven(fuzzPqPrivate).run,
+        .corpus = &pq_key_seeds,
+        .content_max = 4096,
+    },
+    .{
+        .name = "pq-public",
+        .run = Driven(fuzzPqPublic).run,
+        .corpus = &pq_key_seeds,
+        .content_max = 4096,
     },
     .{
         .name = "verify",
