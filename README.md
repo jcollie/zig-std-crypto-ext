@@ -9,7 +9,9 @@ The ciphers, modes, signatures and constructions `std.crypto` leaves out:
 **DES**, **Triple DES**, **AES-192**, **CBC, CFB and ECB** generic over any
 block cipher, **RSA signing**, libsodium's **XChaCha20 secretbox and box**
 with the **HChaCha20** underneath them, the **CPace** PAKE, and the
-password-hash primitives **MD4**, **crypt(3) DES** and **Argon2 version 1.0**.
+password-hash primitives **MD4**, **crypt(3) DES** and **Argon2 version 1.0**,
+and **HashML-DSA**, the pre-hash form of `std`'s post-quantum ML-DSA
+signatures.
 
 Named for what it is rather than for its first occupant — it started as
 `zig-des`, and DES is now the smaller half of it.
@@ -43,7 +45,7 @@ Four homes, with the same history in each.
 
 ## Why this exists
 
-⚠️ **Everything here is obsolete, and that is the point.** Single DES has a
+⚠️ **Most of what is here is obsolete, and that is the point.** Single DES has a
 56-bit key and has been brute-forceable since 1998 [8]. Two-key Triple DES has
 a meet-in-the-middle attack [9], and the 64-bit block gives a birthday bound
 around 32 GiB under one key however long the key is [10]. CBC and CFB
@@ -90,6 +92,14 @@ protocol that has to *sign* — DKIM, JWS `RS256`, a certificate request — has
 nowhere to go. So this library supplies the missing half, and the PKCS#1 and
 PKCS#8 key parsing that has to come with it, since a private key arrives as
 DER inside PEM and `std` will not decode that either.
+
+**The post-quantum pieces are here for the same reason as RSA.** Zig 0.17
+ships ML-KEM, ML-DSA and the hybrid KEMs, and ships them well, so this library
+does not repeat them. What `std` lacks is around their edges. Its ML-DSA signs
+only the message itself, and FIPS 204 also defines HashML-DSA [27], which
+signs a digest with the digest algorithm bound in, for a message too large to
+hold or one already hashed elsewhere. `hash_mldsa` is that, built on `std`'s
+own keys and arithmetic.
 
 ## What it does promise
 
@@ -154,6 +164,15 @@ and `ff` exposes none; the CRT needs no inversion, because the key carries
 trust, and it is not a replacement for an HSM. The doc comment on `rsa` gives
 the numbers and the reasoning.
 
+**HashML-DSA adds no secret-dependent work to `std`'s ML-DSA.** What this
+library computes is the digest of the message and the prefix in front of it,
+both public; the signing arithmetic over the secret key is `std`'s, unchanged.
+So it has no timing target of its own. ML-DSA signing is in any case not
+constant-time by design: it repeats until a candidate signature passes its
+rejection checks, and how many tries that takes varies with the key and the
+message, which FIPS 204 accepts because the rejected candidates reveal
+nothing.
+
 ## What is here
 
 | | |
@@ -176,6 +195,7 @@ the numbers and the reasoning.
 | `crypt3` | The DES inside the traditional Unix `crypt(3)`: DES with its expansion E perturbed by a 12- or 24-bit salt, applied a given number of times. It is not DES, and a `crypt` built from `Des` produces hashes no Unix can read [21]. The key packing, the zero block, the 25 passes and crypt's own base64 belong to the caller, because `crypt`, `bigcrypt`, `crypt16` and BSDi's `_` format each do them differently. The salt is applied by masks, so the timing is `Des`'s. |
 | `Md4` | RFC 1320 MD4 [22], in `std.crypto.hash.Md5`'s shape so that `Hmac(Md4)` works. MD4 is broken far worse than MD5. It is here because the NT password hash is MD4 over UTF-16LE, and so are the Windows cached domain credentials. |
 | `argon2.kdf` | Argon2d, Argon2i and Argon2id at **version 1.0 or 1.3**. `std.crypto.pwhash.argon2` computes only 1.3 [23]. Version 1.0 hashes, written by the reference implementation before 2016 [24], cannot be checked without it. It is `std`'s kdf vendored, with the version as a parameter, and it takes `std`'s own `Params` and `Mode`. |
+| `hash_mldsa.HashMLDSA44(Hash)`, `HashMLDSA65`, `HashMLDSA87` | FIPS 204 HashML-DSA [27]: ML-DSA over a digest of the message rather than the message, with the digest's OID bound into the signature, so it never verifies as a pure ML-DSA signature or the other way round. The keys and signatures are `std.crypto.sign.mldsa`'s own types, so one key signs both ways, and so is the lattice arithmetic; this supplies only the different prefix. `Hash` is any of the twelve digests FIPS 204 approves, from SHA-224 to SHAKE256, and anything else is a compile error. Streaming `Signer` and `Verifier`, context strings, hedged or deterministic signing, and `signDigest`/`verifyDigest` for a digest computed elsewhere. Checked against NIST's ACVP vectors [28]. |
 | `ff` | `std.crypto.ff` with one function put right — the only thing here that corrects the standard library rather than adding to it. See below. |
 
 ### The carried patches
@@ -309,6 +329,14 @@ const sig = try rsa.pkcs1v1_5.Signer(Sha256).sign(&buf, message, sk);
 try rsa.pkcs1v1_5.Signer(Sha256).verify(sig, message, sk.publicKey());
 ```
 
+```zig
+const HashMLDSA = @import("std_crypto_ext").hash_mldsa.HashMLDSA65(std.crypto.hash.sha2.Sha512);
+
+const kp: HashMLDSA.KeyPair = .generate(io);
+const sig = try HashMLDSA.signWithContext(message, &kp.secret_key, null, "my protocol v1");
+try HashMLDSA.verifyWithContext(sig, message, kp.public_key, "my protocol v1");
+```
+
 The contexts are shaped like `std.crypto.core.aes`'s so that they read the same
 way as the cipher next door. That is a familiarity argument and not an
 interoperability one: `std.crypto.modes.ctr` reaches into
@@ -386,6 +414,17 @@ the writer writes back byte for byte, which is what a non-minimal length or
 integer slipping through would break. The writer's output reads back as what
 it was given, for any tag, length and integer. And PEM decodes its own
 encoding of any bytes back to those bytes.
+
+HashML-DSA is checked against NIST's ACVP vectors [28]: signatures generated
+here match NIST's byte for byte, deterministic and hedged, over every approved
+digest and every parameter set, and NIST's verdict on each signature in its
+verification set is this library's. That is also the guard on the one thing
+`hash_mldsa` takes on trust from `std` — that μ is squeezed from the `h` field
+it replaces — since signing with the wrong prefix fails every one of them.
+Its fuzz targets sign any message under any context and check that the
+signature verifies, verifies the same from the digest, and fails as a pure
+signature and under another context; and flip bytes in a real signature,
+which must then be refused.
 
 The XChaCha20 box gets a target of its own, and two of its three properties are
 things no vector can say. Its construction has a seam in the middle — the first
@@ -535,6 +574,15 @@ $ nix develop -c zig build docs-serve   # http://127.0.0.1:8000
     optimizer*, Zig pull request #37025, 30 September 2026.
     <https://codeberg.org/ziglang/zig/pulls/37025>. The value barrier
     `src/ff.zig` carries.
+27. National Institute of Standards and Technology, *Module-Lattice-Based
+    Digital Signature Standard*, FIPS 204, 13 August 2024.
+    <https://doi.org/10.6028/NIST.FIPS.204>. Section 5.4 and Algorithms 4 and
+    5 define HashML-DSA, and Table 1 the digests it may use.
+28. National Institute of Standards and Technology, *Automated Cryptographic
+    Validation Protocol server*, commit `c719d09b`.
+    <https://github.com/usnistgov/ACVP-Server>. The ML-DSA signature
+    generation and verification vectors in `tests/vectors/acvp/`, a subset
+    whose selection `tests/vectors/acvp/README.md` describes.
 
 ## Licence
 

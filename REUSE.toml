@@ -8,3 +8,9 @@ path = ["flake.lock", "build.zig.zon", "build.zig.zon.nix", ".gitignore"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["tests/vectors/acvp/*.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "National Institute of Standards and Technology"
+SPDX-License-Identifier = "NIST-Software"

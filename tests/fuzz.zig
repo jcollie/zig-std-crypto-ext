@@ -34,6 +34,7 @@ const AesEncryptCtx = std.crypto.core.aes.AesEncryptCtx;
 const rsa = des.rsa;
 const der = @import("der");
 const pem = @import("pem");
+const hash_mldsa = des.hash_mldsa;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
@@ -739,6 +740,97 @@ const der_write_seeds = [_][]const u8{
     "\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x80",
 };
 
+// -- HashML-DSA -------------------------------------------------------------------
+//
+// The lattice arithmetic is `std`'s; what is this library's is the prefix
+// that turns `std`'s pure signer into a pre-hash one, and that is what these
+// can get wrong for a message or a context no vector has.
+
+const FuzzHashMLDSA = hash_mldsa.HashMLDSA44(Sha256);
+
+/// The key every HashML-DSA target uses, made once: key generation costs
+/// more than the signing being fuzzed.
+var hash_mldsa_kp: ?FuzzHashMLDSA.KeyPair = null;
+
+fn hashMldsaKeyPair() FuzzHashMLDSA.KeyPair {
+    if (hash_mldsa_kp == null) {
+        hash_mldsa_kp = FuzzHashMLDSA.KeyPair.generateDeterministic(@splat(0x5a)) catch unreachable;
+    }
+    return hash_mldsa_kp.?;
+}
+
+/// Sign and verify any message under any context: the signature verifies,
+/// verifies the same way from the digest, and does not verify as a pure
+/// ML-DSA signature or under a different context.
+fn fuzzHashMldsaSign(_: void, smith: *Smith) !void {
+    const kp = hashMldsaKeyPair();
+    var msg_buf: [1024]u8 = undefined;
+    var ctx_buf: [255]u8 = undefined;
+    const msg = msg_buf[0..smith.slice(&msg_buf)];
+    const ctx = ctx_buf[0..smith.slice(&ctx_buf)];
+    const noise: ?[32]u8 = if (smith.value(bool)) @splat(smith.value(u8)) else null;
+
+    const sig = try FuzzHashMLDSA.signWithContext(msg, &kp.secret_key, noise, ctx);
+    try FuzzHashMLDSA.verifyWithContext(sig, msg, kp.public_key, ctx);
+
+    var d: [FuzzHashMLDSA.digest_length]u8 = undefined;
+    Sha256.hash(msg, &d, .{});
+    try FuzzHashMLDSA.verifyDigest(sig, &d, kp.public_key, ctx);
+
+    try testing.expectError(error.SignatureVerificationFailed, sig.verifyWithContext(msg, kp.public_key, ctx));
+    var other_ctx: [256]u8 = undefined;
+    @memcpy(other_ctx[0..ctx.len], ctx);
+    other_ctx[ctx.len] = 0;
+    try testing.expectError(
+        error.SignatureVerificationFailed,
+        FuzzHashMLDSA.verifyWithContext(sig, msg, kp.public_key, other_ctx[0 .. ctx.len + 1]),
+    );
+}
+
+test "fuzz hash-mldsa signing" {
+    for (hash_mldsa_seeds) |seed| try Driven(fuzzHashMldsaSign).run(seed);
+    try testing.fuzz({}, fuzzHashMldsaSign, .{});
+}
+
+var hash_mldsa_valid: ?[FuzzHashMLDSA.Signature.encoded_length]u8 = null;
+
+/// A real signature with bytes changed is a forgery and has to be refused,
+/// whether or not `std` will even decode it. Random bytes almost never decode
+/// as a signature at all, so this starts from a valid one and flips bytes in
+/// it, which reaches the verifier's arithmetic rather than only its decoder.
+fn fuzzHashMldsaForge(_: void, smith: *Smith) !void {
+    const kp = hashMldsaKeyPair();
+    const msg = "the message that was signed";
+    if (hash_mldsa_valid == null) {
+        hash_mldsa_valid = FuzzHashMLDSA.sign(msg, &kp.secret_key, null).toBytes();
+    }
+    const valid = hash_mldsa_valid.?;
+
+    var forged = valid;
+    var flips: usize = 0;
+    while (flips < 4) : (flips += 1) {
+        const at = smith.valueRangeAtMost(u16, 0, forged.len - 1);
+        forged[at] ^= smith.valueRangeAtMost(u8, 1, 255);
+    }
+    if (std.mem.eql(u8, &forged, &valid)) return; // two flips cancelled
+
+    const sig = FuzzHashMLDSA.Signature.fromBytes(forged) catch return;
+    try testing.expectError(error.SignatureVerificationFailed, FuzzHashMLDSA.verify(sig, msg, kp.public_key));
+}
+
+test "fuzz hash-mldsa forgery" {
+    for (hash_mldsa_seeds) |seed| try Driven(fuzzHashMldsaForge).run(seed);
+    try testing.fuzz({}, fuzzHashMldsaForge, .{});
+}
+
+/// Laid out as `fuzzHashMldsaSign` reads them: a four-byte length and a
+/// message, the same for a context, then eight bytes for whether to hedge.
+const hash_mldsa_seeds = [_][]const u8{
+    "",
+    "\x07\x00\x00\x00message\x03\x00\x00\x00ctx\x00\x00\x00\x00\x00\x00\x00\x00",
+    "\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x2a\x00\x00\x00\x00\x00\x00\x00",
+};
+
 // -- the password primitives ---------------------------------------------------
 //
 // MD4, crypt(3) DES and versioned Argon2 exist for password hashing, and each
@@ -982,6 +1074,18 @@ pub const all = [_]Target{
         .run = Driven(fuzzPem).run,
         .corpus = &key_seeds,
         .content_max = 2048,
+    },
+    .{
+        .name = "hash-mldsa-sign",
+        .run = Driven(fuzzHashMldsaSign).run,
+        .corpus = &hash_mldsa_seeds,
+        .content_max = 1024,
+    },
+    .{
+        .name = "hash-mldsa-forge",
+        .run = Driven(fuzzHashMldsaForge).run,
+        .corpus = &hash_mldsa_seeds,
+        .content_max = 64,
     },
     .{
         .name = "verify",
