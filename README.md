@@ -13,7 +13,8 @@ password-hash primitives **MD4**, **crypt(3) DES** and **Argon2 version 1.0**,
 and, around `std`'s post-quantum algorithms, the hash-based signatures
 **SLH-DSA** and **LMS/HSS** (verification) that `std` lacks, the pre-hash forms **HashML-DSA** and
 **HashSLH-DSA**, and the **PKCS#8 and SubjectPublicKeyInfo** encodings of
-ML-DSA, ML-KEM and SLH-DSA keys.
+ML-DSA, ML-KEM and SLH-DSA keys; and **X.509 certificate** parsing and
+verification that takes ML-DSA alongside RSA, ECDSA and Ed25519.
 
 Named for what it is rather than for its first occupant — it started as
 `zig-des`, and DES is now the smaller half of it.
@@ -44,6 +45,13 @@ Four homes, with the same history in each.
   ```console
   $ rad clone rad:z2UqY7wXCc4xUHRfeaDepK33Kch1Z
   ```
+
+## Reporting issues and contributing
+
+Report problems and send pull requests to the Tangled mirror,
+<https://tangled.org/jcollie.dev/zig-std-crypto-ext>. `CONTRIBUTING.md` says
+what a change needs: vectors from an independent source, fuzz and timing
+targets where they apply, and the checks every commit passes.
 
 ## Why this exists
 
@@ -124,6 +132,17 @@ requires the signing to happen inside a hardware module. So `lms` is a
 **verifier only**, for every parameter set RFC 8554 and RFC 9858 [36]
 define, with RFC 9802's public key encoding [37];
 `docs/adr/0002-lms-verify-only.md` has the reasoning.
+
+**X.509 is here because `std.crypto.Certificate` stops at ML-DSA.** It does
+not know RFC 9881's OIDs [30], so a certificate with an ML-DSA key or
+signature fails to parse, its `Bundle` drops one without a word, and since
+its signature checks are private, a certificate it cannot parse cannot have
+even its classical signature checked through it. A TLS library that has to
+accept ML-DSA certificate chains has nowhere to go. `x509` parses and checks
+certificates of every kind a chain mixes, with `std`'s error names, and puts
+the ones `std` rejects into `std`'s own `Bundle` type;
+`docs/adr/0005-x509-certificates-live-here.md` has why it is here rather
+than in a TLS library.
 
 ## What it does promise
 
@@ -280,6 +299,9 @@ measured.
 | `lms.verify`, `lms.Verifier`, `lms.PublicKey` | RFC 8554 HSS signature verification [34], one to eight levels, over every parameter set RFC 8554 and RFC 9858 [36] define: SHA-256, SHA-256/192, SHAKE256/256 and SHAKE256/192, tree heights 5 to 25, Winternitz 1, 2, 4 and 8. Keys and signatures are taken as the bytes they arrive as; the verifier streams the message, and refuses a broken chain of trees before reading any of it. A tree and its one-time signatures on different hashes is refused. **No signer**, by design. `PublicKey` reads and writes RFC 9802's SubjectPublicKeyInfo [37]. |
 | `lms.verifyLms`, `lms.LmsPublicKey` | The same for a bare LMS tree, without HSS's framing. |
 | `pq_keys.hss` | RFC 9802's SubjectPublicKeyInfo for HSS public keys, under `id-alg-hss-lms-hashsig`, with the buffer lengths. |
+| `x509.parse`, `x509.Certificate` | An X.509 certificate (RFC 5280 [38]) as a view into its DER: the TBSCertificate, issuer and subject Names (as `std` and `Bundle.find` key them), validity in Unix seconds from UTCTime or GeneralizedTime, the public key and its algorithm, the signature and its algorithm, the subject's common name and its subjectAltName. Signatures by RSA PKCS#1 v1.5 (SHA-1 to SHA-512), ECDSA (SHA-224 to SHA-512), Ed25519 and ML-DSA-44/65/87; keys RSA up to 4096 bits, ECDSA on P-256 and P-384, Ed25519 and ML-DSA. RSASSA-PSS, md2, md5 and P-521 parse and are refused at verification as unsupported. Strict DER, every length checked. |
+| `x509.verify`, `x509.verifyHostName` | One certificate against its issuer — names, validity, signature — and against a host name, by `std.crypto.Certificate.Parsed`'s rules and with its error names. |
+| `x509.addCertsFromPem`, `addCertsFromFilePath`, `addCertificate`, `verifyWithBundle` | Load certificates of both kinds into a `std.crypto.Certificate.Bundle`, in file order, the first of a subject Name winning and expired ones dropped, as `std` does; and verify against it. **A bundle holding an ML-DSA certificate must not reach `std`'s `Bundle.verify`, `std.crypto.tls.Client` or `std.http.Client`**, which parse an issuer they find with `catch unreachable`; use `verifyWithBundle`. |
 | `ff` | `std.crypto.ff` with one function put right — the only thing here that corrects the standard library rather than adding to it. See below. |
 
 ### The carried patches
@@ -449,6 +471,20 @@ var pw: std.Io.Writer = .fixed(&pem_out);
 try kp.secret_key.writePem(&pw);
 ```
 
+```zig
+const x509 = @import("std_crypto_ext").x509;
+
+// Trust anchors of any kind, into std's own Bundle type.
+var roots: x509.Bundle = .empty;
+defer roots.deinit(gpa);
+try x509.addCertsFromFilePath(&roots, gpa, io, .cwd(), "roots.pem", now_sec, 1 << 20);
+
+// A leaf, perhaps ML-DSA-signed, checked against them and a host name.
+const leaf = try x509.parse(leaf_der);
+try x509.verifyWithBundle(roots, leaf, now_sec);
+try x509.verifyHostName(leaf, "example.com");
+```
+
 The contexts are shaped like `std.crypto.core.aes`'s so that they read the same
 way as the cipher next door. That is a familiarity argument and not an
 interoperability one: `std.crypto.modes.ctr` reaches into
@@ -580,6 +616,21 @@ for byte, and its own HSS signature over its TBSCertificate verifies with
 that key. Its fuzz targets give any bytes as a key and as a signature, which
 must be taken apart without reading past them and refused, and change bytes
 anywhere in RFC 8554's two-level signature, which must be refused.
+
+`x509` is checked against certificates OpenSSL 3.5 issued for it, by
+`tests/vectors/x509/make.sh`: self-signed ML-DSA-44, -65 and -87 roots; ML-DSA
+leaves under ML-DSA and under ECDSA CAs, and an ECDSA leaf under an ML-DSA CA;
+classical RSA, ECDSA and Ed25519, whose parsed fields, verification and host
+name results must match `std.crypto.Certificate`'s exactly; a tampered
+signature and tampered signed bytes; an expired certificate; wildcard, IP
+address and common-name host names; and two CAs, one classical and one
+ML-DSA, that share a subject Name. Every truncation of every one of them must
+be an error. The bundle tests load both kinds together, through enough
+growth of the map to rehash it several times through `std`'s path and this
+one, and check every certificate is found, in file order, with `std`'s own
+`Bundle.verify` still working on the classical ones. The fuzz target parses
+any bytes, and loads any text as a PEM bundle and checks every entry is found
+by its subject and parses again.
 
 The XChaCha20 box gets a target of its own, and two of its three properties are
 things no vector can say. Its construction has a seam in the middle — the first
@@ -782,6 +833,12 @@ $ nix develop -c zig build docs-serve   # http://127.0.0.1:8000
     Algorithms in Internet X.509 Public Key Infrastructure*, RFC 9802, June
     2025. <https://www.rfc-editor.org/info/rfc9802>. The OID, the
     SubjectPublicKeyInfo, and the self-signed HSS certificate in Appendix C.
+38. David Cooper, Stefan Santesson, Stephen Farrell, Sharon Boeyen, Russell
+    Housley and Tim Polk, *Internet X.509 Public Key Infrastructure
+    Certificate and Certificate Revocation List (CRL) Profile*, RFC 5280, May
+    2008. <https://www.rfc-editor.org/info/rfc5280>. The certificate
+    structure `x509` parses, and section 4.1.1.2's requirement that the two
+    signature algorithms agree.
 
 ## Licence
 

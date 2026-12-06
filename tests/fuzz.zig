@@ -38,6 +38,7 @@ const hash_mldsa = des.hash_mldsa;
 const pq_keys = des.pq_keys;
 const slh_dsa = des.slh_dsa;
 const lms = des.lms;
+const x509 = des.x509;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
@@ -994,6 +995,63 @@ const lms_seeds = [_][]const u8{
         "\x0c\x00\x00\x00" ++ "\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x04",
 };
 
+// -- X.509 ---------------------------------------------------------------------------
+//
+// The parser reads certificates a TLS peer sends, so it is the most exposed
+// thing here: any bytes are parsed without reading past them, and whatever
+// parses can be checked against a host name and against itself without
+// fault. The PEM bundle loader, on any text, leaves a bundle whose every
+// entry is found by its subject and parses again.
+
+fn x509Property(input: []const u8) !void {
+    if (x509.parse(input)) |cert| {
+        try testing.expect(cert.raw.len == input.len);
+        x509.verifyHostName(cert, "example.com") catch {};
+        x509.verify(cert, cert, 0) catch {};
+        var names = cert.dnsNames();
+        while (names.next()) |_| {}
+    } else |_| {}
+
+    var bundle: x509.Bundle = .empty;
+    defer bundle.deinit(backing);
+    x509.addCertsFromPem(&bundle, backing, input, 0) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {},
+    };
+    var it = bundle.map.iterator();
+    while (it.next()) |entry| {
+        const cert = try x509.parseAt(bundle.bytes.items, entry.value_ptr.*);
+        try testing.expectEqual(entry.value_ptr.*, bundle.find(cert.subject).?);
+    }
+}
+
+test "fuzz x509" {
+    for (x509_seeds) |seed| try x509Property(seed);
+    var buf: [16384]u8 = undefined;
+    const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    for (x509_seeds) |seed| {
+        const begin = "-----BEGIN CERTIFICATE-----";
+        const b = (std.mem.find(u8, seed, begin) orelse continue) + begin.len;
+        const e = std.mem.findPos(u8, seed, b, "-----END") orelse continue;
+        const len = decoder.decode(&buf, seed[b..e]) catch continue;
+        try x509Property(buf[0..len]);
+    }
+    try testing.fuzz({}, fuzzX509, .{});
+}
+
+fn fuzzX509(_: void, smith: *Smith) !void {
+    var buffer: [8192]u8 = undefined;
+    try x509Property(buffer[0..smith.slice(&buffer)]);
+}
+
+const x509_seeds = [_][]const u8{
+    "",
+    @embedFile("vectors/x509/p256-ca.pem"),
+    @embedFile("vectors/x509/mldsa-by-mldsa.pem"),
+    @embedFile("vectors/x509/rsa-by-rsa.pem"),
+    @embedFile("vectors/x509/ed25519-root.pem"),
+};
+
 // -- post-quantum key encodings --------------------------------------------------
 //
 // One ML-DSA and one ML-KEM parameter set: the encodings are generic over
@@ -1416,6 +1474,12 @@ pub const all = [_]Target{
         .run = Driven(fuzzLmsForge).run,
         .corpus = &lms_seeds,
         .content_max = 64,
+    },
+    .{
+        .name = "x509",
+        .run = Driven(fuzzX509).run,
+        .corpus = &x509_seeds,
+        .content_max = 8192,
     },
     .{
         .name = "verify",

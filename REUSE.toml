@@ -50,3 +50,11 @@ path = ["tests/vectors/lms/*.json", "tests/vectors/rfc9802/*.pem"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "IETF Trust and the persons identified as the document authors"
 SPDX-License-Identifier = "BSD-3-Clause"
+
+# Certificates issued for these tests by tests/vectors/x509/make.sh, and the
+# keys it leaves beside them, which are not committed.
+[[annotations]]
+path = ["tests/vectors/x509/*.pem", "tests/vectors/x509/*.key", "tests/vectors/x509/.gitignore"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"
