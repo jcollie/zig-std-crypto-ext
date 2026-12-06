@@ -1441,6 +1441,11 @@ pub const Target = struct {
     /// buffer rather than a truncated one, so a generator that does not know
     /// this number hands the target nothing at all most of the time.
     content_max: usize,
+    /// About how many of the cheapest targets' inputs one of this target's
+    /// costs to run. `--iterations` gives each target that count divided by
+    /// this; it is measured, not exact, and only has to keep a CI run's
+    /// fuzzing within minutes.
+    cost: u32 = 1,
 };
 
 fn Driven(comptime one: fn (void, *Smith) anyerror!void) type {
@@ -1500,6 +1505,7 @@ pub const all = [_]Target{
         .run = Driven(fuzzHashMldsaSign).run,
         .corpus = &hash_mldsa_seeds,
         .content_max = 1024,
+        .cost = 20,
     },
     .{
         .name = "hash-mldsa-forge",
@@ -1524,12 +1530,14 @@ pub const all = [_]Target{
         .run = Driven(fuzzSlhSign).run,
         .corpus = &slh_seeds,
         .content_max = 512,
+        .cost = 100,
     },
     .{
         .name = "slh-forge",
         .run = Driven(fuzzSlhForge).run,
         .corpus = &slh_seeds,
         .content_max = 64,
+        .cost = 20,
     },
     .{
         .name = "lms-parse",
@@ -1542,6 +1550,7 @@ pub const all = [_]Target{
         .run = Driven(fuzzLmsForge).run,
         .corpus = &lms_seeds,
         .content_max = 64,
+        .cost = 20,
     },
     .{
         .name = "x509",
@@ -1560,6 +1569,7 @@ pub const all = [_]Target{
         .run = Driven(fuzzP521Forge).run,
         .corpus = &p521_seeds,
         .content_max = 64,
+        .cost = 50,
     },
     .{
         .name = "verify",

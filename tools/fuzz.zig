@@ -204,7 +204,12 @@ pub fn main(init: std.process.Init) !void {
 
         var runs: u64 = 0;
         const deadline = nowMs(io) + @as(i64, seconds) * 1000;
-        while (if (iterations) |n| runs < n else nowMs(io) < deadline) : (runs += 1) {
+        // A count is a count of cheap inputs: a target whose every input
+        // signs or verifies gets proportionally fewer, so that a fixed
+        // `--iterations` takes minutes rather than hours. `--seconds` is
+        // already fair and is left alone.
+        const budget: ?u64 = if (iterations) |n| @max(1, n / target.cost) else null;
+        while (if (budget) |n| runs < n else nowMs(io) < deadline) : (runs += 1) {
             try makeInput(gpa, &buffer, random, target);
             watch.begin(io, target.name, buffer.items);
             const result = target.run(buffer.items);
