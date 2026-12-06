@@ -19,6 +19,6 @@ here is obsolete" framing gives way to say so.
   SP 800-208 and it sees far less deployment; LMS covers the need.
 - **FN-DSA / Falcon (FIPS 206)**: out until FIPS 206 is published final. It
   was still unpublished in December 2026.
-- **ML-DSA in X.509 chains and TLS**: out. It would mean forking
-  `std.crypto.Certificate` and `std.crypto.tls`, which belongs upstream in Zig
-  rather than in a library beside it.
+- **ML-DSA in TLS**: out; that is zig-tls's.
+- **ML-DSA in X.509**: first out, as belonging upstream in Zig, then taken
+  in; see `0005-x509-certificates-live-here.md`.
