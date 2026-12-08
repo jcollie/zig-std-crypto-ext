@@ -59,3 +59,60 @@ _Avoid_: full key, raw key
 The message digest a **pre-hash signature** is computed over, from one of the
 hash functions FIPS 204 and FIPS 205 approve for it.
 _Avoid_: PH, message hash
+
+## Merkle Tree Certificates
+
+**Issuance log**:
+An append-only log of certificate entries run by one CA, to which only that
+CA adds. Its **subtrees** are what **cosigners** sign.
+_Avoid_: CT log, transparency log (when the MTC log is meant)
+
+**Subtree**:
+An aligned range of an **issuance log**'s entries, `[start, end)` with
+`start` a multiple of the range's size rounded up to a power of two, named by
+its Merkle tree hash.
+_Avoid_: batch, tree head
+
+**Inclusion proof**:
+The sibling hashes that tie one log entry to the hash of a **subtree** that
+contains it.
+_Avoid_: audit path, Merkle path
+
+**Cosigner**:
+A party, identified by a **trust anchor ID**, that signs **subtrees** of an
+**issuance log**. The CA is always one; witnesses may be others.
+_Avoid_: witness (for the CA's own signature), signer
+
+**Cosignature**:
+A **cosigner**'s signature over one **subtree**.
+_Avoid_: witness signature, co-signature
+
+**Trust anchor ID**:
+A short relative OID naming a trust anchor: a CA, a **cosigner**, or a
+**landmark**.
+_Avoid_: CA ID (except where the draft means a CA's specifically), anchor name
+
+**Landmark**:
+A tree size an **issuance log** commits to in advance, whose **subtrees**
+are distributed to relying parties ahead of time and expire.
+_Avoid_: checkpoint, batch
+
+**Trusted subtree**:
+A **subtree** a relying party already holds and trusts without any
+**cosignature**, typically one between two **landmarks**.
+_Avoid_: pinned root, landmark subtree (as a synonym for the landmark itself)
+
+**Standalone certificate**:
+A Merkle tree certificate carrying an **inclusion proof** and the
+**cosignatures** that make it verifiable with only the **cosigners**' keys.
+_Avoid_: full certificate, signed MTC
+
+**Landmark-relative certificate**:
+A Merkle tree certificate carrying only an **inclusion proof** to a
+**trusted subtree**, and no **cosignatures**.
+_Avoid_: signatureless certificate, compact certificate
+
+**MTC trust store**:
+What a relying party trusts Merkle tree certificates against: its
+**cosigners**, its **trusted subtrees**, and the serial ranges revoked.
+_Avoid_: bundle (that is the X.509 root set), trust list
