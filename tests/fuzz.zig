@@ -43,6 +43,8 @@ const P521Ecdsa = des.ecdsa.EcdsaP521Sha512;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
+const merkle = des.merkle;
+const merkle_reference = @import("merkle_reference.zig");
 
 /// Unused here -- nothing in this library allocates -- but the standalone
 /// driver sets it, so it has to exist.
@@ -1431,6 +1433,103 @@ fn fuzzCpace(_: void, smith: *Smith) !void {
     try cpaceProperty(buffer[0..smith.slice(&buffer)]);
 }
 
+// -- Merkle tree proofs -------------------------------------------------------
+//
+// A proof, the subtree it is for, the entry's index and the tree's size all
+// arrive in a certificate from whoever sent it, so all of them are chosen by
+// an attacker. Any u64 at all must be refused or accepted without a panic,
+// an overflow or a loop that does not end; and a real proof, altered, must
+// not verify.
+
+/// The arbitrary case: four u64s -- start, end, index, tree size -- then a
+/// proof. Nothing these can be is allowed to crash, and whatever an inclusion
+/// proof evaluates to is what it then verifies against.
+fn fuzzMerkle(_: void, smith: *Smith) !void {
+    const T = merkle.Sha256;
+    const s: merkle.Subtree = .{ .start = smith.value(u64), .end = smith.value(u64) };
+    const index = smith.value(u64);
+    const tree_size = smith.value(u64);
+    var buf: [64 * T.digest_length]u8 = undefined;
+    const proof = buf[0..smith.slice(&buf)];
+    const entry = T.leafHash("entry");
+    if (T.evaluateInclusion(s, index, &entry, proof)) |got| {
+        try T.verifyInclusion(s, index, &entry, proof, &got);
+    } else |_| {}
+    T.verifyConsistency(s, tree_size, &entry, &entry, proof) catch {};
+    if (s.start <= s.end) {
+        const pair = merkle.coveringSubtrees(s.start, s.end);
+        try testing.expect(pair[0].isValid() and pair[1].isValid());
+        try testing.expect(pair[0].start <= s.start and pair[0].end == pair[1].start and pair[1].end == s.end);
+    }
+}
+
+test "fuzz merkle proofs" {
+    for (merkle_seeds) |seed| try Driven(fuzzMerkle).run(seed);
+    try testing.fuzz({}, fuzzMerkle, .{});
+}
+
+var merkle_ref: merkle_reference.Reference = .{};
+
+/// The forgery case: a real inclusion and consistency proof from a tree of up
+/// to 130 entries, with bytes altered, against the true hashes. The proofs
+/// come from `merkle_reference.zig`, which `tests/merkle.zig` checks against
+/// the draft's own vectors.
+fn fuzzMerkleForge(_: void, smith: *Smith) !void {
+    const T = merkle.Sha256;
+    const n = smith.valueRangeAtMost(u64, 1, merkle_reference.max_size - 1);
+    // A valid subtree of that tree, holding at least one entry.
+    var s: merkle.Subtree = undefined;
+    while (true) {
+        const end = smith.valueRangeAtMost(u64, 1, n);
+        s = .{ .start = smith.valueRangeAtMost(u64, 0, end - 1), .end = end };
+        if (s.isValid()) break;
+        if (smith.eos()) {
+            s = .{ .start = 0, .end = n };
+            break;
+        }
+    }
+    const index = smith.valueRangeAtMost(u64, s.start, s.end - 1);
+    const entry = merkle_ref.mth(index, index + 1);
+    const node = merkle_ref.mth(s.start, s.end);
+    const root = merkle_ref.mth(0, n);
+
+    var inclusion = merkle_ref.inclusion(s.start, s.end, index);
+    var consistency = merkle_ref.consistency(s.start, s.end, n);
+    try T.verifyInclusion(s, index, &entry, inclusion.bytes(), &node);
+    try T.verifyConsistency(s, n, &node, &root, consistency.bytes());
+
+    const in_bytes = std.mem.sliceAsBytes(inclusion.hashes[0..inclusion.len]);
+    const co_bytes = std.mem.sliceAsBytes(consistency.hashes[0..consistency.len]);
+    if (in_bytes.len > 0) {
+        const at = smith.valueRangeAtMost(u32, 0, @intCast(in_bytes.len - 1));
+        in_bytes[at] ^= smith.valueRangeAtMost(u8, 1, 255);
+        if (T.verifyInclusion(s, index, &entry, inclusion.bytes(), &node)) |_| return error.TestUnexpectedResult else |_| {}
+    }
+    if (co_bytes.len > 0) {
+        const at = smith.valueRangeAtMost(u32, 0, @intCast(co_bytes.len - 1));
+        co_bytes[at] ^= smith.valueRangeAtMost(u8, 1, 255);
+        if (T.verifyConsistency(s, n, &node, &root, consistency.bytes())) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}
+
+test "fuzz merkle forgery" {
+    for (merkle_seeds) |seed| try Driven(fuzzMerkleForge).run(seed);
+    try testing.fuzz({}, fuzzMerkleForge, .{});
+}
+
+/// Laid out for `fuzzMerkle`: start, end, index and tree size as
+/// little-endian u64s, then a four-byte length and that many bytes of proof.
+const merkle_seeds = [_][]const u8{
+    "",
+    // Entry 10 of [8, 13) in a tree of 14, with a proof one hash long.
+    "\x08" ++ @as([7]u8, @splat(0)) ++ "\x0d" ++ @as([7]u8, @splat(0)) ++
+        "\x0a" ++ @as([7]u8, @splat(0)) ++ "\x0e" ++ @as([7]u8, @splat(0)) ++
+        "\x20\x00\x00\x00" ++ @as([32]u8, @splat(0x11)),
+    // The whole of u64, which a careless BIT_CEIL overflows.
+    @as([8]u8, @splat(0)) ++ @as([8]u8, @splat(0xff)) ++
+        @as([8]u8, @splat(0xfe)) ++ @as([8]u8, @splat(0xff)) ++ "\x00\x00\x00\x00",
+};
+
 pub const Target = struct {
     name: []const u8,
     run: *const fn (input: []const u8) anyerror!void,
@@ -1600,6 +1699,18 @@ pub const all = [_]Target{
         .run = Driven(fuzzArgon2).run,
         .corpus = &cipher_seeds,
         .content_max = 128,
+    },
+    .{
+        .name = "merkle",
+        .run = Driven(fuzzMerkle).run,
+        .corpus = &merkle_seeds,
+        .content_max = 64 * 32,
+    },
+    .{
+        .name = "merkle-forge",
+        .run = Driven(fuzzMerkleForge).run,
+        .corpus = &merkle_seeds,
+        .content_max = 64,
     },
     .{
         .name = "cpace",

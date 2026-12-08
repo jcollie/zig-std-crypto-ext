@@ -51,6 +51,16 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "IETF Trust and the persons identified as the document authors"
 SPDX-License-Identifier = "BSD-3-Clause"
 
+# The large-tree proofs from the PLANTS working group's repository for
+# draft-ietf-plants-merkle-tree-certs, unchanged; tests/vectors/plants/README.md
+# says from where. A contribution to an IETF working group's document, under
+# the IETF Trust's licence for code components.
+[[annotations]]
+path = ["tests/vectors/plants/*.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "IETF Trust and the persons identified as the document authors"
+SPDX-License-Identifier = "BSD-3-Clause"
+
 # Certificates issued for these tests by tests/vectors/x509/make.sh, and the
 # keys it leaves beside them, which are not committed.
 [[annotations]]

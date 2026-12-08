@@ -93,6 +93,10 @@ pub const pq_keys = @import("pq_keys.zig");
 pub const slh_dsa = @import("slh_dsa.zig");
 pub const lms = @import("lms.zig");
 pub const x509 = @import("x509.zig");
+/// RFC 9162 Merkle trees and the subtrees of Merkle tree certificates: the
+/// relying party's checks of inclusion and consistency proofs, which
+/// `std.crypto` has nothing of. Tracks draft-ietf-plants-merkle-tree-certs.
+pub const merkle = @import("merkle.zig");
 pub const p521 = @import("p521.zig");
 pub const P521 = p521.P521;
 pub const ecdsa = @import("ecdsa.zig");
@@ -163,6 +167,7 @@ test {
     _ = slh_dsa;
     _ = lms;
     _ = x509;
+    _ = merkle;
     _ = p521;
     _ = ecdsa;
     _ = @import("prehash.zig");
