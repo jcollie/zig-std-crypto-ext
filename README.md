@@ -18,7 +18,8 @@ post-quantum algorithms, the hash-based signatures
 ML-DSA, ML-KEM and SLH-DSA keys; **X.509 certificate** parsing and
 verification that takes ML-DSA alongside RSA, ECDSA and Ed25519; and the
 **Merkle tree** inclusion and consistency proofs of Certificate Transparency
-and of Merkle tree certificates.
+and of Merkle tree certificates, and the **trust anchor IDs** TLS uses to say
+which certificate authorities it trusts.
 
 Named for what it is rather than for its first occupant — it started as
 `zig-des`, and DES is now the smaller half of it.
@@ -333,6 +334,7 @@ overflow.
 | `ecdsa.Ecdsa(Curve, Hash)`, `ecdsa.EcdsaP521Sha512` | `std.crypto.sign.ecdsa`, vendored with three fixes that make it work for P-521: scalar reduction at any width, nonce candidates masked to the order's bit length, and strict DER through this library's reader and writer, with the long-form lengths a P-521 signature needs and `std`'s cannot read. For P-256 and P-384 its signatures are `std`'s, byte for byte. |
 | `merkle.Sha256`, `merkle.Tree(Hash)` | RFC 9162 Merkle tree hashing [42], and the relying party's checks over it: `verifyInclusion` and `evaluateInclusion` for an entry in a subtree, and `verifyConsistency` for a subtree in a tree, from draft-ietf-plants-merkle-tree-certs-09 Section 4 [43]. RFC 9162's own inclusion and consistency proofs are the case of a subtree starting at zero. Proofs are taken as their hashes back to back, as a certificate carries them. Nothing here builds a tree or makes a proof. **Tracks a draft**, so it may change in a minor release. |
 | `merkle.Subtree`, `merkle.coveringSubtrees` | A range of a tree's entries, and whether it is a subtree; and the two subtrees that cover any interval, as a CA chooses what to sign. |
+| `TrustAnchorId`, `trust_anchor_id.Pattern`, `trust_anchor_id.patternContains` | The trust anchor IDs of draft-ietf-tls-trust-anchor-ids-08 [46], a relative object identifier of at most 32 bytes, in binary and as dotted decimal text (`32473.1`); and the patterns of its Section 5.3.1, a range for each component (`32473.{100-200}.{7-}`), with the byte-for-byte procedure that decides whether one contains an ID. Every bound a pattern can hold prints exactly, however large. Nothing here speaks TLS. **Tracks a draft**, so it may change in a minor release. |
 | `ff` | `std.crypto.ff` with one function put right — the only thing here that corrects the standard library rather than adding to it. See below. |
 
 ### The carried patches
@@ -690,6 +692,13 @@ trees of nearly 2^64 entries. Two fuzz targets give it start, end, index and
 tree size anywhere in `u64` with any proof, which must not panic or loop, and
 alter bytes of real proofs, which must not verify.
 
+`trust_anchor_id` is checked against draft-ietf-tls-trust-anchor-ids-08 [46]:
+every case of its Appendix B, IDs and patterns that are not well formed, and
+the patterns of its Section 7.3 example, in text and in binary. The fuzz
+target hands any two byte strings to the matching procedure, and checks that
+whatever is accepted as an ID or a pattern prints as text that reads back to
+the same bytes, and that an ID's own text, read as a pattern, contains it.
+
 The XChaCha20 box gets a target of its own, and two of its three properties are
 things no vector can say. Its construction has a seam in the middle — the first
 32 bytes of the message ride in the block that also carries the Poly1305 key, and
@@ -929,6 +938,11 @@ $ nix develop -c zig build docs-serve   # http://127.0.0.1:8000
     *Large Consistency Proof Test Vectors*, in
     <https://github.com/ietf-plants-wg/merkle-tree-certs>, commit
     `e41014c9`. The files in `tests/vectors/plants/`.
+46. Bob Beck, David Benjamin, Devon O'Brien and Kyle Nekritz, *TLS Trust
+    Anchor Identifiers*, draft-ietf-tls-trust-anchor-ids-08, 2 December
+    2026. <https://datatracker.ietf.org/doc/html/draft-ietf-tls-trust-anchor-ids-08>.
+    The trust anchor IDs and patterns of Sections 4 and 5.3.1, and the
+    examples of Appendix B and Section 7.3.
 
 ## Licence
 

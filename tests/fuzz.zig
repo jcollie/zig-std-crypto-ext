@@ -45,6 +45,7 @@ const SecretBox = des.XChaCha20SecretBox;
 const hChaCha20 = des.hChaCha20;
 const merkle = des.merkle;
 const merkle_reference = @import("merkle_reference.zig");
+const trust_anchor_id = des.trust_anchor_id;
 
 /// Unused here -- nothing in this library allocates -- but the standalone
 /// driver sets it, so it has to exist.
@@ -1530,6 +1531,76 @@ const merkle_seeds = [_][]const u8{
         @as([8]u8, @splat(0xfe)) ++ @as([8]u8, @splat(0xff)) ++ "\x00\x00\x00\x00",
 };
 
+// -- Trust anchor IDs --------------------------------------------------------
+//
+// IDs and patterns arrive from the peer in a ClientHello or a server's
+// EncryptedExtensions, and patterns from a PEM file. Any bytes at all must be
+// refused or accepted without a panic; what is accepted must print as text
+// that parses back to the same bytes; and an ID's text, read as a pattern of
+// single values, is a pattern that holds it.
+
+/// Two byte strings, each tried as an ID and as a pattern, and the first
+/// matched against the second.
+fn fuzzTrustAnchorId(_: void, smith: *Smith) !void {
+    var a_buf: [trust_anchor_id.max_pattern_length + 1]u8 = undefined;
+    var b_buf: [trust_anchor_id.max_pattern_length + 1]u8 = undefined;
+    const a = a_buf[0..smith.slice(&a_buf)];
+    const b = b_buf[0..smith.slice(&b_buf)];
+    _ = trust_anchor_id.patternContains(a, b);
+    for ([_][]const u8{ a, b }) |bytes| {
+        var text: [2048]u8 = undefined;
+        if (trust_anchor_id.TrustAnchorId.fromBytes(bytes)) |id| {
+            const printed = try std.fmt.bufPrint(&text, "{f}", .{id});
+            const back: trust_anchor_id.TrustAnchorId = try .parse(printed);
+            try testing.expectEqualSlices(u8, bytes, back.bytes());
+            const exact: trust_anchor_id.Pattern = try .parse(printed);
+            try testing.expect(exact.contains(&id));
+        } else |_| {}
+        if (trust_anchor_id.Pattern.fromBytes(bytes)) |pattern| {
+            // Text holds bounds of 224 bits, 32 base-128 digits, and no more;
+            // past that the binary form is the only one, and the text has to
+            // be refused rather than read as something else.
+            const printed = try std.fmt.bufPrint(&text, "{f}", .{pattern});
+            if (trust_anchor_id.Pattern.parse(printed)) |back| {
+                try testing.expectEqualSlices(u8, bytes, back.bytes());
+            } else |err| {
+                try testing.expectEqual(error.InvalidPattern, err);
+                try testing.expect(hasComponentLongerThan(bytes, 32));
+            }
+        } else |_| {}
+    }
+}
+
+/// Whether any base-128 integer in `bytes` -- a well-formed pattern -- takes
+/// more than `n` digits.
+fn hasComponentLongerThan(bytes: []const u8, n: usize) bool {
+    var run: usize = 0;
+    for (bytes) |b| {
+        if (b == 0x80 and run == 0) continue; // infinity
+        run += 1;
+        if (run > n) return true;
+        if (b & 0x80 == 0) run = 0;
+    }
+    return false;
+}
+
+test "fuzz trust anchor ids" {
+    for (trust_anchor_id_seeds) |seed| try Driven(fuzzTrustAnchorId).run(seed);
+    try testing.fuzz({}, fuzzTrustAnchorId, .{});
+}
+
+/// Laid out for `fuzzTrustAnchorId`: two four-byte lengths, each followed by
+/// that many bytes.
+const trust_anchor_id_seeds = [_][]const u8{
+    "",
+    // The pattern 32473.{100-}.{100-200} and the ID 32473.150.150.
+    "\x0b\x00\x00\x00" ++ "\x81\xfd\x59\x81\xfd\x59\x64\x80\x64\x81\x48" ++
+        "\x07\x00\x00\x00" ++ "\x81\xfd\x59\x81\x16\x81\x16",
+    // §7.3's 2187.2.{100-200} and the ID 2187.2.150.
+    "\x09\x00\x00\x00" ++ "\x91\x0b\x91\x0b\x02\x02\x64\x81\x48" ++
+        "\x05\x00\x00\x00" ++ "\x91\x0b\x02\x81\x16",
+};
+
 pub const Target = struct {
     name: []const u8,
     run: *const fn (input: []const u8) anyerror!void,
@@ -1713,9 +1784,25 @@ pub const all = [_]Target{
         .content_max = 64,
     },
     .{
+        .name = "trust-anchor-id",
+        .run = Driven(fuzzTrustAnchorId).run,
+        .corpus = &trust_anchor_id_seeds,
+        .content_max = trust_anchor_id.max_pattern_length + 1,
+    },
+    .{
         .name = "cpace",
         .run = Driven(fuzzCpace).run,
         .corpus = &cpace_seeds,
         .content_max = 256,
     },
 };
+
+test "the trust anchor ID seeds hold what they say" {
+    var smith: Smith = .{ .in = trust_anchor_id_seeds[1] };
+    var a_buf: [256]u8 = undefined;
+    var b_buf: [256]u8 = undefined;
+    const pattern: trust_anchor_id.Pattern = try .fromBytes(a_buf[0..smith.slice(&a_buf)]);
+    const id: trust_anchor_id.TrustAnchorId = try .fromBytes(b_buf[0..smith.slice(&b_buf)]);
+    try testing.expect(pattern.contains(&id));
+    try testing.expect(pattern.contains(&try .parse("32473.150.150")));
+}

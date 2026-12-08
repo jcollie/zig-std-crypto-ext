@@ -97,6 +97,11 @@ pub const x509 = @import("x509.zig");
 /// relying party's checks of inclusion and consistency proofs, which
 /// `std.crypto` has nothing of. Tracks draft-ietf-plants-merkle-tree-certs.
 pub const merkle = @import("merkle.zig");
+/// The trust anchor IDs of draft-ietf-tls-trust-anchor-ids, which name the
+/// CAs, cosigners and landmarks of Merkle tree certificates, and the
+/// patterns that match groups of them.
+pub const trust_anchor_id = @import("trust_anchor_id.zig");
+pub const TrustAnchorId = trust_anchor_id.TrustAnchorId;
 pub const p521 = @import("p521.zig");
 pub const P521 = p521.P521;
 pub const ecdsa = @import("ecdsa.zig");
@@ -168,6 +173,7 @@ test {
     _ = lms;
     _ = x509;
     _ = merkle;
+    _ = trust_anchor_id;
     _ = p521;
     _ = ecdsa;
     _ = @import("prehash.zig");
