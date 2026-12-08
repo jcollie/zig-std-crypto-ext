@@ -148,6 +148,14 @@ pub const TrustAnchorId = struct {
         return id;
     }
 
+    /// Adds `component` to the end: `32473.1` becomes `32473.1.5`. Fails,
+    /// leaving `id` as it was, if the component does not fit in 224 bits or
+    /// the result would be longer than `max_length`.
+    pub fn append(id: *TrustAnchorId, component: u256) Error!void {
+        if (component >> 224 != 0) return error.InvalidTrustAnchorId;
+        id.len += @intCast(encodeComponent(id.buf[id.len..], component) catch return error.InvalidTrustAnchorId);
+    }
+
     /// The binary form.
     pub fn bytes(id: *const TrustAnchorId) []const u8 {
         return id.buf[0..id.len];
@@ -318,6 +326,25 @@ test "IDs that are not IDs" {
         try testing.expectError(error.InvalidTrustAnchorId, TrustAnchorId.fromBytes(b));
     for ([_][]const u8{ "", "1..2", "01.2", "1.-2", "x", "1." }) |t|
         try testing.expectError(error.InvalidTrustAnchorId, TrustAnchorId.parse(t));
+}
+
+test "an ID grows a component at a time, up to its limit" {
+    var id = try TrustAnchorId.parse("32473");
+    try id.append(1);
+    try id.append(300);
+    try testing.expect(id.eql(&try TrustAnchorId.parse("32473.1.300")));
+    try testing.expectError(error.InvalidTrustAnchorId, id.append(@as(u256, 1) << 224));
+
+    // 28 more bytes fit exactly; a 29th does not, and changes nothing.
+    var full = try TrustAnchorId.parse("1");
+    while (full.len < max_length) try full.append(1);
+    try testing.expectEqual(max_length, full.len);
+    try testing.expectError(error.InvalidTrustAnchorId, full.append(1));
+    try testing.expectEqual(max_length, full.len);
+    // The largest component, 32 bytes on its own, fits only an ID of one.
+    var short = try TrustAnchorId.parse("1");
+    try testing.expectError(error.InvalidTrustAnchorId, short.append((@as(u256, 1) << 224) - 1));
+    try testing.expect(short.eql(&try TrustAnchorId.parse("1")));
 }
 
 test "the example pattern of Section 5.3.1" {

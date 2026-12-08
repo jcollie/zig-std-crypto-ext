@@ -105,7 +105,35 @@ pub const TrustedSubtree = struct {
     /// Unix seconds after which it is no longer trusted. Landmarks age out
     /// as the certificates relative to them expire.
     not_after: i64,
+    /// The number of the landmark it is one of the two subtrees of, if it is
+    /// a landmark subtree (Section 6.4.1). It changes nothing about which
+    /// certificates verify; it is what `Authority.advertised` tells a server
+    /// to say which landmark-relative certificates this relying party takes.
+    landmark: ?u64 = null,
 };
+
+/// The trust anchor ID of landmark `landmark` of log `log_number`,
+/// `{caID landmarks(1) N L}`: the ID of a certificate relative to it
+/// (Sections 5.1 and 8.2). Fails if it would not fit in a trust anchor ID.
+pub fn landmarkId(ca: TrustAnchorId, log_number: u16, landmark: u64) tai.Error!TrustAnchorId {
+    return extendId(ca, 1, log_number, landmark);
+}
+
+/// The trust anchor ID of the landmark group `{caID landmarkGroups(2) N L}`
+/// (Section 8.2.1): every standalone certificate of the CA, and every
+/// certificate relative to landmarks 0 through `landmark` of log
+/// `log_number`. One of these says all a relying party knows of a log.
+pub fn landmarkGroupId(ca: TrustAnchorId, log_number: u16, landmark: u64) tai.Error!TrustAnchorId {
+    return extendId(ca, 2, log_number, landmark);
+}
+
+fn extendId(ca: TrustAnchorId, arc: u8, log_number: u16, landmark: u64) tai.Error!TrustAnchorId {
+    var id = ca;
+    try id.append(arc);
+    try id.append(log_number);
+    try id.append(landmark);
+    return id;
+}
 
 /// The serial numbers `first` through `last`, both included.
 pub const SerialRange = struct {
@@ -142,6 +170,56 @@ pub const Authority = struct {
         if (serial < a.min_serial or serial > a.max_serial) return true;
         for (a.revoked) |r| if (r.contains(serial)) return true;
         return false;
+    }
+
+    /// The trust anchor IDs a relying party should ask for to be sent this
+    /// CA's certificates at `now_sec`, as Section 8.2.1 recommends: for
+    /// each log with a landmark subtree still trusted, the landmark group of
+    /// the newest such landmark, in the order the logs first appear in
+    /// `trusted_subtrees`; or, if there are none, the CA ID alone. Each group
+    /// takes in the CA ID, so a server holding only a standalone certificate
+    /// still sends it.
+    pub fn advertised(a: *const Authority, now_sec: i64) Advertised {
+        return .{ .authority = a, .now_sec = now_sec };
+    }
+};
+
+/// What `Authority.advertised` returns.
+pub const Advertised = struct {
+    authority: *const Authority,
+    now_sec: i64,
+    next_subtree: usize = 0,
+    any: bool = false,
+    done: bool = false,
+
+    pub fn next(it: *Advertised) ?TrustAnchorId {
+        const subtrees = it.authority.trusted_subtrees;
+        while (it.next_subtree < subtrees.len) {
+            const i = it.next_subtree;
+            it.next_subtree += 1;
+            const t = &subtrees[i];
+            if (!it.live(t)) continue;
+            // A log is answered at its first live landmark subtree.
+            const first = for (subtrees[0..i]) |*e| {
+                if (e.log_number == t.log_number and it.live(e)) break false;
+            } else true;
+            if (!first) continue;
+            var newest = t.landmark.?;
+            for (subtrees[i + 1 ..]) |*e| {
+                if (e.log_number == t.log_number and it.live(e)) newest = @max(newest, e.landmark.?);
+            }
+            // A CA ID too long to extend has no landmark groups to ask for.
+            const id = landmarkGroupId(it.authority.id, t.log_number, newest) catch continue;
+            it.any = true;
+            return id;
+        }
+        if (it.any or it.done) return null;
+        it.done = true;
+        return it.authority.id;
+    }
+
+    fn live(it: *const Advertised, t: *const TrustedSubtree) bool {
+        return t.landmark != null and it.now_sec <= t.not_after;
     }
 };
 
@@ -730,4 +808,54 @@ test "a cosigned subtree is laid out as Section 5.3.1 says" {
         "\x00\x00\x00\x00\x00\x00\x00\x00" ++
         "\x1boid/1.3.6.1.4.1.32473.1.0.1" ++
         "\x00\x00\x00\x00\x00\x00\x00\x04" ++ "\x00\x00\x00\x00\x00\x00\x00\x08" ++ &hash, m);
+}
+
+test "the landmark IDs of Section 8.2's example" {
+    const ca = try TrustAnchorId.parse("32473.100");
+    try testing.expect((try landmarkId(ca, 8, 42)).eql(&try TrustAnchorId.parse("32473.100.1.8.42")));
+    try testing.expect((try landmarkGroupId(ca, 8, 42)).eql(&try TrustAnchorId.parse("32473.100.2.8.42")));
+    // The demo's patterns for a certificate relative to landmark 2 of log 1,
+    // and for a standalone one, from its CERTIFICATE PROPERTIES.
+    const demo = try TrustAnchorId.parse("32473.1");
+    const relative = try tai.Pattern.parse("32473.1.2.1.{2-}");
+    const standalone = try tai.Pattern.parse("32473.1.2.{0-}.{0-}");
+    try testing.expect(relative.contains(&try landmarkGroupId(demo, 1, 2)));
+    try testing.expect(relative.contains(&try landmarkGroupId(demo, 1, 7)));
+    try testing.expect(!relative.contains(&try landmarkGroupId(demo, 1, 1)));
+    try testing.expect(!relative.contains(&try landmarkGroupId(demo, 2, 2)));
+    try testing.expect(standalone.contains(&try landmarkGroupId(demo, 2, 1)));
+    var long = try TrustAnchorId.parse("1");
+    while (long.len < tai.max_length - 3) try long.append(1);
+    try testing.expectError(error.InvalidTrustAnchorId, landmarkGroupId(long, 300, 1));
+}
+
+test "an authority advertises its newest live landmark per log, or its CA ID" {
+    const zero: Digest = @splat(0);
+    const ca = try TrustAnchorId.parse("32473.100");
+    const subtree: Subtree = .{ .start = 0, .end = 16 };
+    const subtrees = [_]TrustedSubtree{
+        .{ .log_number = 8, .subtree = subtree, .hash = zero, .not_after = 100, .landmark = 41 },
+        .{ .log_number = 3, .subtree = subtree, .hash = zero, .not_after = 100, .landmark = 5 },
+        .{ .log_number = 8, .subtree = subtree, .hash = zero, .not_after = 100, .landmark = 42 },
+        .{ .log_number = 8, .subtree = subtree, .hash = zero, .not_after = 50, .landmark = 43 },
+        // Not a landmark's, so it says nothing about what to ask for.
+        .{ .log_number = 9, .subtree = subtree, .hash = zero, .not_after = 100 },
+    };
+    var a: Authority = .{ .id = ca, .cosigners = &.{}, .trusted_subtrees = &subtrees };
+
+    const expect = struct {
+        fn run(auth: *const Authority, now: i64, want: []const []const u8) !void {
+            var it = auth.advertised(now);
+            for (want) |w| try testing.expect(it.next().?.eql(&try TrustAnchorId.parse(w)));
+            try testing.expectEqual(null, it.next());
+            try testing.expectEqual(null, it.next());
+        }
+    }.run;
+    try expect(&a, 50, &.{ "32473.100.2.8.43", "32473.100.2.3.5" });
+    try expect(&a, 51, &.{ "32473.100.2.8.42", "32473.100.2.3.5" });
+    try expect(&a, 101, &.{"32473.100"});
+    a.trusted_subtrees = subtrees[3..];
+    try expect(&a, 51, &.{"32473.100"});
+    a.trusted_subtrees = &.{};
+    try expect(&a, 0, &.{"32473.100"});
 }
