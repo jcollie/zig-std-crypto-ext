@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     // post-quantum key encodings against the RFCs' example keys and
     // OpenSSL's, and the LMS verifier against the RFCs' test cases and
     // NIST's.
-    for ([_][]const u8{ "tests/hash_mldsa.zig", "tests/pq_keys.zig", "tests/lms.zig", "tests/x509.zig", "tests/ecdsa.zig", "tests/merkle.zig", "tests/trust_anchor_id.zig" }) |path| {
+    for ([_][]const u8{ "tests/hash_mldsa.zig", "tests/pq_keys.zig", "tests/lms.zig", "tests/x509.zig", "tests/ecdsa.zig", "tests/merkle.zig", "tests/trust_anchor_id.zig", "tests/mtc.zig" }) |path| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(path),
@@ -199,6 +199,29 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench", "Time SLH-DSA key generation, signing and verification");
     bench_step.dependOn(&run_bench.step);
     check_step.dependOn(&bench.step);
+
+    // The Merkle tree certificates `tests/mtc.zig` verifies, from a
+    // deterministic CA, log and cosigners: `zig build mtc-fixtures` rewrites
+    // `tests/vectors/mtc/`, which is committed. `tools/mtc_fixtures.zig` says
+    // what is in it.
+    const mtc_fixtures = b.addExecutable(.{
+        .name = "mtc-fixtures",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/mtc_fixtures.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "std_crypto_ext", .module = mod },
+                .{ .name = "der", .module = encodings.der },
+            },
+        }),
+    });
+    const run_mtc_fixtures = b.addRunArtifact(mtc_fixtures);
+    run_mtc_fixtures.setCwd(b.path("."));
+    run_mtc_fixtures.has_side_effects = true;
+    const mtc_fixtures_step = b.step("mtc-fixtures", "Rewrite the Merkle tree certificate test vectors");
+    mtc_fixtures_step.dependOn(&run_mtc_fixtures.step);
+    check_step.dependOn(&mtc_fixtures.step);
 
     // The constant-time claim, measured: `zig build timing` times the cipher
     // and the key helpers on fixed and on random inputs and asks a t-test

@@ -1618,6 +1618,114 @@ pub const Target = struct {
     cost: u32 = 1,
 };
 
+// -- Merkle tree certificates ------------------------------------------------
+//
+// An MTCProof from bytes nobody chose, which must be read without fault; and
+// a real certificate with bytes changed, which must never verify. Every byte
+// of a Merkle tree certificate is hashed into the log or checked against the
+// trust store, so a change that still verifies is a forgery.
+
+const mtc = x509.mtc;
+
+/// `vectors/mtc/ca-only.pem` as DER, decoded once.
+var mtc_cert_buf: [4096]u8 = undefined;
+var mtc_cert: ?[]const u8 = null;
+var mtc_ca_buf: [4096]u8 = undefined;
+var mtc_authority: ?mtc.Authority = null;
+var mtc_cosigners: [1]mtc.Cosigner = undefined;
+
+fn mtcFixture() struct { []const u8, mtc.Authority } {
+    if (mtc_cert == null) {
+        mtc_cert = pemCertificate(&mtc_cert_buf, @embedFile("vectors/mtc/ca-only.pem"));
+        const ca = mtc.parseAuthorityCertificate(pemCertificate(&mtc_ca_buf, @embedFile("vectors/mtc/ca.pem"))) catch unreachable;
+        mtc_cosigners = .{ca.cosigner};
+        mtc_authority = .{
+            .id = ca.id,
+            .cosigners = &mtc_cosigners,
+            .min_serial = ca.min_serial,
+            .max_serial = ca.max_serial,
+        };
+    }
+    return .{ mtc_cert.?, mtc_authority.? };
+}
+
+fn pemCertificate(buf: []u8, text: []const u8) []const u8 {
+    const begin = "-----BEGIN CERTIFICATE-----";
+    const b = std.mem.find(u8, text, begin).? + begin.len;
+    const e = std.mem.findPos(u8, text, b, "-----END").?;
+    const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    return buf[0 .. decoder.decode(buf, text[b..e]) catch unreachable];
+}
+
+/// 2027-01-01, inside the fixture's validity.
+const mtc_now: i64 = 1798761600;
+
+fn fuzzMtcProof(_: void, smith: *Smith) !void {
+    var buf: [4096]u8 = undefined;
+    const bytes = buf[0..smith.slice(&buf)];
+    const proof = mtc.Proof.parse(bytes) catch return;
+    // What parses has its cosigners in order: shorter IDs first, then by
+    // their bytes, and none twice.
+    var it = proof.cosignatures();
+    var previous: ?[]const u8 = null;
+    while (it.next()) |c| {
+        try testing.expect(c.cosigner_id.len > 0);
+        if (previous) |p| try testing.expect(p.len < c.cosigner_id.len or
+            (p.len == c.cosigner_id.len and std.mem.order(u8, p, c.cosigner_id) == .lt));
+        previous = c.cosigner_id;
+    }
+}
+
+test "fuzz mtc proofs" {
+    for (mtc_proof_seeds) |seed| try Driven(fuzzMtcProof).run(seed);
+    try testing.fuzz({}, fuzzMtcProof, .{});
+}
+
+fn fuzzMtcForge(_: void, smith: *Smith) !void {
+    const cert, const authority = mtcFixture();
+    var forged: [4096]u8 = undefined;
+    @memcpy(forged[0..cert.len], cert);
+    const f = forged[0..cert.len];
+    for (0..4) |_| {
+        const at = smith.valueRangeAtMost(u16, 0, @intCast(f.len - 1));
+        f[at] ^= smith.valueRangeAtMost(u8, 1, 255);
+    }
+    if (std.mem.eql(u8, f, cert)) f[f.len - 1] ^= 1;
+    if (mtc.verify(f, .{ .authorities = &.{authority} }, mtc_now)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+test "fuzz mtc forgery" {
+    // The certificate as it is verifies, so the forgeries start from a real
+    // one.
+    const cert, const authority = mtcFixture();
+    _ = try mtc.verify(cert, .{ .authorities = &.{authority} }, mtc_now);
+    for (mtc_forge_seeds) |seed| try Driven(fuzzMtcForge).run(seed);
+    try testing.fuzz({}, fuzzMtcForge, .{});
+}
+
+/// Laid out for `fuzzMtcProof`: a four-byte length and a proof.
+const mtc_proof_seeds = [_][]const u8{
+    "",
+    // No extensions, [8, 13), one hash of proof, one cosignature from 1.
+    "\x40\x00\x00\x00" ++ "\x00\x00" ++ "\x00\x00\x00\x00\x00\x08" ++ "\x00\x00\x00\x00\x00\x0d" ++
+        "\x00\x20" ++ @as([32]u8, @splat(0x11)) ++ "\x00\x00\x06" ++ "\x01\x01" ++ "\x00\x02\xab\xcd",
+};
+
+/// Empty, which changes the certificate's last byte: the fuzzer picks the
+/// rest.
+const mtc_forge_seeds = [_][]const u8{""};
+
+test "the MTC proof seed holds a proof" {
+    var smith: Smith = .{ .in = mtc_proof_seeds[1] };
+    var buf: [4096]u8 = undefined;
+    const proof = try mtc.Proof.parse(buf[0..smith.slice(&buf)]);
+    try testing.expectEqual(8, proof.subtree.start);
+    try testing.expectEqual(13, proof.subtree.end);
+    var it = proof.cosignatures();
+    try testing.expectEqualSlices(u8, "\x01", it.next().?.cosigner_id);
+    try testing.expectEqual(null, it.next());
+}
+
 fn Driven(comptime one: fn (void, *Smith) anyerror!void) type {
     return struct {
         fn run(input: []const u8) anyerror!void {
@@ -1788,6 +1896,18 @@ pub const all = [_]Target{
         .run = Driven(fuzzTrustAnchorId).run,
         .corpus = &trust_anchor_id_seeds,
         .content_max = trust_anchor_id.max_pattern_length + 1,
+    },
+    .{
+        .name = "mtc-proof",
+        .run = Driven(fuzzMtcProof).run,
+        .corpus = &mtc_proof_seeds,
+        .content_max = 4096,
+    },
+    .{
+        .name = "mtc-forge",
+        .run = Driven(fuzzMtcForge).run,
+        .corpus = &mtc_forge_seeds,
+        .content_max = 64,
     },
     .{
         .name = "cpace",

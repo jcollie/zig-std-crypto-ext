@@ -52,11 +52,11 @@ SPDX-FileCopyrightText = "IETF Trust and the persons identified as the document 
 SPDX-License-Identifier = "BSD-3-Clause"
 
 # The large-tree proofs from the PLANTS working group's repository for
-# draft-ietf-plants-merkle-tree-certs, unchanged; tests/vectors/plants/README.md
-# says from where. A contribution to an IETF working group's document, under
+# draft-ietf-plants-merkle-tree-certs, and what its demo implementation
+# writes, unchanged; tests/vectors/plants/README.md says from where. A contribution to an IETF working group's document, under
 # the IETF Trust's licence for code components.
 [[annotations]]
-path = ["tests/vectors/plants/*.json"]
+path = ["tests/vectors/plants/*.json", "tests/vectors/plants/demo/*.pem", "tests/vectors/plants/demo/policy.txt"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "IETF Trust and the persons identified as the document authors"
 SPDX-License-Identifier = "BSD-3-Clause"
@@ -89,3 +89,10 @@ path = ["src/p521/p521_64.zig", "src/p521/p521_scalar_64.zig"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "The Fiat Cryptography Authors"
 SPDX-License-Identifier = "MIT OR Apache-2.0 OR BSD-1-Clause"
+
+# Merkle tree certificates written by tools/mtc_fixtures.zig for these tests.
+[[annotations]]
+path = ["tests/vectors/mtc/*.pem", "tests/vectors/mtc/*.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"

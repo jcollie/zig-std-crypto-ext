@@ -173,6 +173,7 @@ test {
     _ = lms;
     _ = x509;
     _ = merkle;
+    _ = x509.mtc;
     _ = trust_anchor_id;
     _ = p521;
     _ = ecdsa;

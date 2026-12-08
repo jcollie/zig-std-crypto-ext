@@ -50,6 +50,10 @@ const ecdsa = @import("ecdsa.zig");
 const rsa = @import("rsa.zig");
 
 const StdCertificate = crypto.Certificate;
+
+/// Merkle tree certificates, verified against a trust store rather than an
+/// issuer. Tracks draft-ietf-plants-merkle-tree-certs-09.
+pub const mtc = @import("x509_mtc.zig");
 pub const Bundle = StdCertificate.Bundle;
 
 /// What can be wrong with a certificate's bytes. The names are `std`'s, so
@@ -90,6 +94,13 @@ pub const SignatureAlgorithm = enum {
     ml_dsa_44,
     ml_dsa_65,
     ml_dsa_87,
+    /// id-alg-mtcProof: a Merkle tree certificate, whose "signature" is an
+    /// inclusion proof and cosignatures. It verifies only through
+    /// `x509.mtc.verify`, against a trust store, never against an issuer.
+    mtc_proof,
+    /// id-alg-unsigned (RFC 9925): a certificate that carries no signature,
+    /// as a trust anchor may. Nothing verifies it.
+    unsigned,
 };
 
 pub const NamedCurve = enum { p256, p384, p521 };
@@ -184,6 +195,10 @@ const oid = struct {
     const ml_dsa_44 = "\x60\x86\x48\x01\x65\x03\x04\x03\x11";
     const ml_dsa_65 = "\x60\x86\x48\x01\x65\x03\x04\x03\x12";
     const ml_dsa_87 = "\x60\x86\x48\x01\x65\x03\x04\x03\x13";
+    /// 1.3.6.1.5.5.7.6.67, draft-ietf-plants-merkle-tree-certs.
+    const mtc_proof = "\x2b\x06\x01\x05\x05\x07\x06\x43";
+    /// 1.3.6.1.5.5.7.6.36, RFC 9925.
+    const unsigned = "\x2b\x06\x01\x05\x05\x07\x06\x24";
     const common_name = "\x55\x04\x03";
     const subject_alt_name = "\x55\x1d\x11";
 };
@@ -218,6 +233,13 @@ fn takeBitString(r: *der.Reader) ParseError![]const u8 {
     return raw[1..];
 }
 
+/// A signature AlgorithmIdentifier, given as the contents of its SEQUENCE:
+/// what a structure that names a signing algorithm -- a Merkle tree CA's
+/// extension, say -- carries.
+pub fn parseSignatureAlgorithmIdentifier(contents: []const u8) ParseError!SignatureAlgorithm {
+    return parseSignatureAlgorithm(contents);
+}
+
 /// The signature AlgorithmIdentifier. RSA's parameters are NULL or absent;
 /// ECDSA's, Ed25519's and ML-DSA's must be absent; RSASSA-PSS's are kept
 /// unread, since it is not verified.
@@ -242,6 +264,8 @@ fn parseSignatureAlgorithm(bytes: []const u8) ParseError!SignatureAlgorithm {
         .{ oid.ml_dsa_44, .ml_dsa_44, .absent },
         .{ oid.ml_dsa_65, .ml_dsa_65, .absent },
         .{ oid.ml_dsa_87, .ml_dsa_87, .absent },
+        .{ oid.mtc_proof, .mtc_proof, .absent },
+        .{ oid.unsigned, .unsigned, .absent },
     };
     for (table) |e| {
         if (!mem.eql(u8, o, e[0])) continue;
@@ -502,6 +526,9 @@ pub fn verifySignature(
     const sha2 = crypto.hash.sha2;
     switch (algorithm) {
         .md2WithRSAEncryption, .md5WithRSAEncryption, .rsassa_pss => return error.CertificateSignatureAlgorithmUnsupported,
+        // Neither is a signature by a key: one is checked against a trust
+        // store by `mtc.verify`, the other is not checked at all.
+        .mtc_proof, .unsigned => return error.CertificateSignatureAlgorithmUnsupported,
         inline .sha1WithRSAEncryption,
         .sha224WithRSAEncryption,
         .sha256WithRSAEncryption,
@@ -675,7 +702,7 @@ pub fn addCertificate(bundle: *Bundle, gpa: Allocator, cert_der: []const u8, now
 /// signature algorithm and key are ones `std` knows.
 fn stdCanParse(cert: Certificate) bool {
     const sig_ok = switch (cert.signature_algorithm) {
-        .ml_dsa_44, .ml_dsa_65, .ml_dsa_87, .rsassa_pss => false,
+        .ml_dsa_44, .ml_dsa_65, .ml_dsa_87, .rsassa_pss, .mtc_proof, .unsigned => false,
         else => true,
     };
     const key_ok = switch (cert.public_key_algorithm) {
