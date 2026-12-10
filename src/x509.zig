@@ -75,6 +75,9 @@ pub const ParseError = error{
     /// The TBSCertificate's signature algorithm differs from the
     /// certificate's.
     CertificateSignatureAlgorithmMismatch,
+    /// Two extensions with the same OID, which RFC 5280 section 4.2 rules
+    /// out.
+    CertificateHasDuplicateExtension,
 };
 
 pub const SignatureAlgorithm = enum {
@@ -146,12 +149,35 @@ pub const Certificate = struct {
     /// The subjectAltName extension's GeneralNames, as the contents of its
     /// SEQUENCE, or empty when there is no such extension.
     subject_alt_name: []const u8,
+    /// The basicConstraints extension, or null when there is none.
+    basic_constraints: ?BasicConstraints = null,
+    /// The keyUsage extension's bits, bit 0 (digitalSignature) as the
+    /// least significant, or null when there is no such extension.
+    key_usage: ?u16 = null,
+    /// The nameConstraints extension, as the contents of its SEQUENCE, or
+    /// empty when there is no such extension. `parse` has checked its
+    /// structure; `checkPath` applies it.
+    name_constraints: []const u8 = "",
+    /// Whether an extension marked critical is one this module does not
+    /// process. RFC 5280 section 4.2 says such a certificate is to be
+    /// rejected, and `checkPath` does.
+    unhandled_critical_extension: bool = false,
 
     /// The subjectAltName's dNSName entries, in order.
     pub fn dnsNames(self: *const Certificate) GeneralNameIterator {
         return .{ .r = .init(self.subject_alt_name), .tag = general_name_dns };
     }
 };
+
+pub const BasicConstraints = struct {
+    ca: bool,
+    /// pathLenConstraint: how many intermediate CAs, not counting
+    /// self-issued ones, may follow this one. Null is no limit.
+    path_len: ?u32,
+};
+
+/// keyUsage's keyCertSign bit, in `Certificate.key_usage`.
+pub const key_usage_key_cert_sign: u16 = 1 << 5;
 
 const general_name_dns = 0x82; // [2] IMPLICIT IA5String
 const general_name_ip = 0x87; // [7] IMPLICIT OCTET STRING
@@ -201,6 +227,12 @@ const oid = struct {
     const unsigned = "\x2b\x06\x01\x05\x05\x07\x06\x24";
     const common_name = "\x55\x04\x03";
     const subject_alt_name = "\x55\x1d\x11";
+    const subject_key_identifier = "\x55\x1d\x0e";
+    const key_usage = "\x55\x1d\x0f";
+    const basic_constraints = "\x55\x1d\x13";
+    const name_constraints = "\x55\x1d\x1e";
+    const authority_key_identifier = "\x55\x1d\x23";
+    const ext_key_usage = "\x55\x1d\x25";
 };
 
 // -- parsing -----------------------------------------------------------------
@@ -396,6 +428,35 @@ fn findCommonName(name: []const u8) ParseError![]const u8 {
     return cn;
 }
 
+/// A DER BOOLEAN: one byte, zero or 0xff.
+fn parseBoolean(r: *der.Reader) ParseError!bool {
+    const b = try expect(r, 0x01);
+    if (b.len != 1 or (b[0] != 0 and b[0] != 0xff)) return error.CertificateFieldHasInvalidLength;
+    return b[0] != 0;
+}
+
+/// RFC 5280 section 4.2.1.10's NameConstraints, given as its SEQUENCE's
+/// contents: `[0] permittedSubtrees` and `[1] excludedSubtrees`, each a
+/// non-empty SEQUENCE OF GeneralSubtree, each a SEQUENCE holding one
+/// GeneralName and, optionally, `[0] minimum` and `[1] maximum`. Which
+/// kinds of name it constrains is `checkPath`'s concern.
+fn checkNameConstraintsShape(nc: []const u8) ParseError!void {
+    var r: der.Reader = .init(nc);
+    if (r.atEnd()) return error.CertificateFieldHasInvalidLength;
+    inline for (.{ 0, 1 }) |n| {
+        if (r.peek() == der.tag.contextConstructed(n)) {
+            var subtrees: der.Reader = .init(try expect(&r, der.tag.contextConstructed(n)));
+            if (subtrees.atEnd()) return error.CertificateFieldHasInvalidLength;
+            while (!subtrees.atEnd()) {
+                var subtree = try expectSeq(&subtrees);
+                _ = subtree.takeAny() catch return error.CertificateFieldHasInvalidLength;
+                while (!subtree.atEnd()) _ = subtree.takeAny() catch return error.CertificateFieldHasInvalidLength;
+            }
+        }
+    }
+    try finish(r);
+}
+
 /// Parses a certificate that is the whole of `bytes`.
 pub fn parse(bytes: []const u8) ParseError!Certificate {
     var outer: der.Reader = .init(bytes);
@@ -455,6 +516,10 @@ fn parsePrefix(outer: *der.Reader) ParseError!Certificate {
     // issuerUniqueID [1] and subjectUniqueID [2], ignored; then
     // extensions [3].
     var subject_alt_name: []const u8 = "";
+    var basic_constraints: ?BasicConstraints = null;
+    var key_usage: ?u16 = null;
+    var name_constraints: []const u8 = "";
+    var unhandled_critical_extension = false;
     if (version != .v1) {
         if (tbs.peek() == der.tag.contextPrimitive(1)) _ = tbs.takeAny() catch return error.CertificateFieldHasInvalidLength;
         if (tbs.peek() == der.tag.contextPrimitive(2)) _ = tbs.takeAny() catch return error.CertificateFieldHasInvalidLength;
@@ -462,17 +527,56 @@ fn parsePrefix(outer: *der.Reader) ParseError!Certificate {
             var wrapper: der.Reader = .init(try expect(&tbs, der.tag.contextConstructed(3)));
             var extensions = try expectSeq(&wrapper);
             try finish(wrapper);
+            const all_extensions = extensions;
             while (!extensions.atEnd()) {
+                const ext_start = extensions.i;
                 var ext = try expectSeq(&extensions);
                 const ext_id = try expect(&ext, der.tag.oid);
-                if (ext.peek() == 0x01) _ = try expect(&ext, 0x01); // critical
+                // RFC 5280 section 4.2: "A certificate MUST NOT include more
+                // than one instance of a particular extension."
+                var earlier = all_extensions;
+                while (earlier.i < ext_start) {
+                    var e = try expectSeq(&earlier);
+                    if (mem.eql(u8, try expect(&e, der.tag.oid), ext_id)) return error.CertificateHasDuplicateExtension;
+                }
+                const critical = if (ext.peek() == 0x01) try parseBoolean(&ext) else false;
                 const value = try expect(&ext, der.tag.octet_string);
                 try finish(ext);
+                var v: der.Reader = .init(value);
                 if (mem.eql(u8, ext_id, oid.subject_alt_name)) {
-                    var names: der.Reader = .init(value);
-                    subject_alt_name = try expect(&names, der.tag.sequence);
-                    try finish(names);
+                    subject_alt_name = try expect(&v, der.tag.sequence);
+                } else if (mem.eql(u8, ext_id, oid.basic_constraints)) {
+                    var bc = try expectSeq(&v);
+                    const ca = if (bc.peek() == 0x01) try parseBoolean(&bc) else false;
+                    var path_len: ?u32 = null;
+                    if (bc.peek() == der.tag.integer) {
+                        const n = bc.takeUnsignedInteger() catch return error.CertificateFieldHasInvalidLength;
+                        if (n.len > 4) return error.CertificateFieldHasInvalidLength;
+                        var x: u32 = 0;
+                        for (n) |b| x = x << 8 | b;
+                        path_len = x;
+                    }
+                    try finish(bc);
+                    basic_constraints = .{ .ca = ca, .path_len = path_len };
+                } else if (mem.eql(u8, ext_id, oid.key_usage)) {
+                    // A BIT STRING of up to nine bits, named from the most
+                    // significant bit of the first byte.
+                    const bits = try expect(&v, der.tag.bit_string);
+                    if (bits.len < 2 or bits.len > 3 or bits[0] > 7) return error.CertificateHasInvalidBitString;
+                    var x: u16 = 0;
+                    for (bits[1..], 0..) |b, i| x |= @as(u16, @bitReverse(b)) << @intCast(8 * i);
+                    key_usage = x;
+                } else if (mem.eql(u8, ext_id, oid.name_constraints)) {
+                    name_constraints = try expect(&v, der.tag.sequence);
+                    try checkNameConstraintsShape(name_constraints);
+                } else {
+                    if (critical and !mem.eql(u8, ext_id, oid.ext_key_usage) and
+                        !mem.eql(u8, ext_id, oid.subject_key_identifier) and
+                        !mem.eql(u8, ext_id, oid.authority_key_identifier))
+                        unhandled_critical_extension = true;
+                    v.i = value.len;
                 }
+                try finish(v);
             }
         }
     }
@@ -493,6 +597,10 @@ fn parsePrefix(outer: *der.Reader) ParseError!Certificate {
         .signature = signature,
         .common_name = try findCommonName(subject),
         .subject_alt_name = subject_alt_name,
+        .basic_constraints = basic_constraints,
+        .key_usage = key_usage,
+        .name_constraints = name_constraints,
+        .unhandled_critical_extension = unhandled_critical_extension,
     };
 }
 
@@ -804,11 +912,194 @@ pub const BundleVerifyError = VerifyError || error{CertificateIssuerNotFound};
 /// `std.http.Client`, on a bundle that `addCertificate` or
 /// `addCertsFromPem` has put such a certificate into: see
 /// `addCertificate`.
+///
+/// It checks one link and nothing about the trust anchor it ends at: a path
+/// wants `anchorFor` and then `checkPath`.
 pub fn verifyWithBundle(bundle: Bundle, subject: Certificate, now_sec: i64) BundleVerifyError!void {
+    _ = try anchorFor(bundle, subject, now_sec);
+}
+
+/// `verifyWithBundle`, returning the certificate in `bundle` that issued
+/// `subject`, so that it can end the path given to `checkPath`. It points
+/// into `bundle.bytes`.
+pub fn anchorFor(bundle: Bundle, subject: Certificate, now_sec: i64) BundleVerifyError!Certificate {
     const index = bundle.find(subject.issuer) orelse return error.CertificateIssuerNotFound;
     // Everything in a bundle was parsed on the way in, by `std` or by this.
     const issuer = parseAt(bundle.bytes.items, index) catch return error.CertificateIssuerNotFound;
-    return verify(subject, issuer, now_sec);
+    try verify(subject, issuer, now_sec);
+    return issuer;
+}
+
+// -- paths ---------------------------------------------------------------------
+
+pub const PathError = error{
+    /// A certificate that issued another is not a CA: it has no
+    /// basicConstraints with cA set (RFC 5280 section 6.1.4 (k)).
+    CertificateIssuerNotCa,
+    /// A certificate that issued another has a keyUsage without
+    /// keyCertSign (section 6.1.4 (n)).
+    CertificateIssuerKeyUsageInvalid,
+    /// More intermediate CAs below a CA than its pathLenConstraint allows
+    /// (section 6.1.4 (l) and (m)).
+    CertificatePathTooLong,
+    /// A critical extension this module does not process (section 4.2).
+    CertificateHasUnhandledCriticalExtension,
+    /// A name outside a CA's permitted subtrees, or inside its excluded
+    /// ones (section 4.2.1.10).
+    CertificateNameNotPermitted,
+    /// A name constraint on a kind of name other than a DNS name or an IP
+    /// address, which this module cannot check and so does not pass.
+    CertificateNameConstraintUnsupported,
+};
+
+/// RFC 5280 section 6.1's checks on a path that has already been checked
+/// link by link with `verify` or `anchorFor`, all but the signatures and
+/// validity those check: `path[0]` is the end entity, each certificate is
+/// issued by the one after it, and the last is the trust anchor. A path of
+/// one, a trusted certificate on its own, is checked only for unhandled
+/// critical extensions.
+///
+/// - Every certificate's critical extensions are ones this module
+///   processes.
+/// - Every issuer, the trust anchor included, is a CA: basicConstraints
+///   with cA set. A trust anchor without basicConstraints passes if it is a
+///   version 1 certificate or its keyUsage allows keyCertSign, as OpenSSL
+///   has it; an intermediate does not.
+/// - An issuer with a keyUsage has keyCertSign in it.
+/// - No issuer has more intermediates below it than its pathLenConstraint;
+///   self-issued intermediates are not counted.
+/// - Every issuer's nameConstraints, the trust anchor's included, hold for
+///   every certificate below it but self-issued intermediates: for the DNS
+///   names and IP addresses in its subjectAltName, and for an end entity
+///   without one, for its common name taken as a DNS name, since that is
+///   what `verifyHostName` matches then. A constraint on any other kind of
+///   name fails with `error.CertificateNameConstraintUnsupported`.
+///
+/// Certificate policies are not processed, so a critical policy extension
+/// fails as unhandled.
+pub fn checkPath(path: []const Certificate) PathError!void {
+    for (path) |c| if (c.unhandled_critical_extension) return error.CertificateHasUnhandledCriticalExtension;
+    var below: u32 = 0;
+    for (path[@min(1, path.len)..], 1..) |ca, i| {
+        if (ca.basic_constraints) |bc| {
+            if (!bc.ca) return error.CertificateIssuerNotCa;
+            if (bc.path_len) |max| if (below > max) return error.CertificatePathTooLong;
+        } else {
+            const anchor = i == path.len - 1;
+            const signs = if (ca.key_usage) |ku| ku & key_usage_key_cert_sign != 0 else false;
+            if (!anchor or !(ca.version == .v1 or signs)) return error.CertificateIssuerNotCa;
+        }
+        if (ca.key_usage) |ku| if (ku & key_usage_key_cert_sign == 0) return error.CertificateIssuerKeyUsageInvalid;
+        if (ca.name_constraints.len != 0) {
+            for (path[0..i], 0..) |sub, j| {
+                if (j != 0 and selfIssued(sub)) continue;
+                try checkNames(ca.name_constraints, sub, j == 0);
+            }
+        }
+        if (!selfIssued(ca)) below +|= 1;
+    }
+}
+
+fn selfIssued(c: Certificate) bool {
+    return mem.eql(u8, c.issuer, c.subject);
+}
+
+/// `sub`'s names against one CA's NameConstraints, whose shape `parse` has
+/// checked.
+fn checkNames(nc: []const u8, sub: Certificate, end_entity: bool) PathError!void {
+    var r: der.Reader = .init(nc);
+    const permitted = if (r.peek() == der.tag.contextConstructed(0)) r.take(der.tag.contextConstructed(0)) catch unreachable else "";
+    const excluded = if (r.peek() == der.tag.contextConstructed(1)) r.take(der.tag.contextConstructed(1)) catch unreachable else "";
+
+    // Every constraint first, so that one this cannot check fails whatever
+    // names the certificate has.
+    for ([_][]const u8{ permitted, excluded }) |subtrees| {
+        var it: der.Reader = .init(subtrees);
+        while (!it.atEnd()) {
+            var subtree: der.Reader = .init(it.take(der.tag.sequence) catch unreachable);
+            const base = subtree.takeAny() catch unreachable;
+            // minimum and maximum: RFC 5280 has minimum be zero and
+            // maximum absent, and DER leaves the default unwritten.
+            if (!subtree.atEnd()) return error.CertificateNameConstraintUnsupported;
+            switch (base.tag) {
+                general_name_dns => {},
+                general_name_ip => if (base.contents.len != 8 and base.contents.len != 32)
+                    return error.CertificateNameConstraintUnsupported,
+                else => return error.CertificateNameConstraintUnsupported,
+            }
+        }
+    }
+
+    if (sub.subject_alt_name.len == 0) {
+        if (end_entity and sub.common_name.len != 0)
+            try checkName(permitted, excluded, general_name_dns, sub.common_name);
+        return;
+    }
+    var names: der.Reader = .init(sub.subject_alt_name);
+    while (!names.atEnd()) {
+        const name = names.takeAny() catch return error.CertificateNameNotPermitted;
+        switch (name.tag) {
+            general_name_dns, general_name_ip => try checkName(permitted, excluded, name.tag, name.contents),
+            else => {},
+        }
+    }
+}
+
+/// One name: outside every excluded subtree of its kind, and inside one of
+/// the permitted ones if there are any of its kind.
+fn checkName(permitted: []const u8, excluded: []const u8, kind: u8, name: []const u8) PathError!void {
+    var it: der.Reader = .init(excluded);
+    while (!it.atEnd()) {
+        var subtree: der.Reader = .init(it.take(der.tag.sequence) catch unreachable);
+        const base = subtree.takeAny() catch unreachable;
+        if (base.tag != kind) continue;
+        const hit = if (kind == general_name_dns) dnsExcluded(name, base.contents) else ipWithin(name, base.contents);
+        if (hit) return error.CertificateNameNotPermitted;
+    }
+    var constrained = false;
+    it = .init(permitted);
+    while (!it.atEnd()) {
+        var subtree: der.Reader = .init(it.take(der.tag.sequence) catch unreachable);
+        const base = subtree.takeAny() catch unreachable;
+        if (base.tag != kind) continue;
+        constrained = true;
+        const hit = if (kind == general_name_dns) dnsWithin(name, base.contents) else ipWithin(name, base.contents);
+        if (hit) return;
+    }
+    if (constrained) return error.CertificateNameNotPermitted;
+}
+
+/// RFC 5280 section 4.2.1.10, as OpenSSL reads it: a constraint is a domain
+/// and everything under it, or with a leading dot, only what is under it.
+/// The empty constraint is every name. A wildcard is taken literally, so
+/// `*.example.com` is under `example.com`.
+fn dnsWithin(name: []const u8, constraint: []const u8) bool {
+    if (constraint.len == 0) return true;
+    if (name.len < constraint.len) return false;
+    const tail = name[name.len - constraint.len ..];
+    if (!std.ascii.eqlIgnoreCase(tail, constraint)) return false;
+    if (constraint[0] == '.') return name.len > constraint.len;
+    return name.len == constraint.len or name[name.len - constraint.len - 1] == '.';
+}
+
+/// `dnsWithin`, and also a wildcard that could stand for a name inside the
+/// constraint: `*.example.com` against an excluded `foo.example.com`, which
+/// OpenSSL lets through.
+fn dnsExcluded(name: []const u8, constraint: []const u8) bool {
+    if (dnsWithin(name, constraint)) return true;
+    if (!mem.startsWith(u8, name, "*.") or constraint.len == 0 or constraint[0] == '.') return false;
+    const base = name[2..];
+    const dot = mem.findScalar(u8, constraint, '.') orelse return false;
+    return dot > 0 and std.ascii.eqlIgnoreCase(constraint[dot + 1 ..], base);
+}
+
+/// An address against an address and mask of the same family.
+fn ipWithin(ip: []const u8, constraint: []const u8) bool {
+    if (constraint.len != 2 * ip.len) return false;
+    const net = constraint[0..ip.len];
+    const mask = constraint[ip.len..];
+    for (ip, net, mask) |a, n, m| if (a & m != n & m) return false;
+    return true;
 }
 
 // -- tests -------------------------------------------------------------------
@@ -833,6 +1124,27 @@ test "times" {
         r = .init(bad);
         try testing.expectError(error.CertificateTimeInvalid, parseTime(&r));
     }
+}
+
+test "DNS name constraints" {
+    try testing.expect(dnsWithin("example.com", "example.com"));
+    try testing.expect(dnsWithin("www.EXAMPLE.com", "example.COM"));
+    try testing.expect(!dnsWithin("notexample.com", "example.com"));
+    try testing.expect(!dnsWithin("example.com", ".example.com"));
+    try testing.expect(dnsWithin("a.example.com", ".example.com"));
+    try testing.expect(dnsWithin("anything", ""));
+    try testing.expect(dnsWithin("*.example.com", "example.com"));
+    try testing.expect(!dnsWithin("*.example.com", "foo.example.com"));
+    try testing.expect(dnsExcluded("*.example.com", "foo.example.com"));
+    try testing.expect(!dnsExcluded("*.example.com", "a.foo.example.com"));
+    try testing.expect(!dnsExcluded("*.example.com", ".foo.example.com"));
+    try testing.expect(!dnsExcluded("www.example.com", "foo.example.com"));
+}
+
+test "IP address constraints" {
+    try testing.expect(ipWithin("\x0a\x01\x02\x03", "\x0a\x00\x00\x00\xff\x00\x00\x00"));
+    try testing.expect(!ipWithin("\x0b\x01\x02\x03", "\x0a\x00\x00\x00\xff\x00\x00\x00"));
+    try testing.expect(!ipWithin("\x0a\x01\x02\x03", &@as([32]u8, @splat(0x0a))));
 }
 
 test "host names, as std has them" {

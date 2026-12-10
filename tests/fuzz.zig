@@ -1012,6 +1012,10 @@ fn x509Property(input: []const u8) !void {
         try testing.expect(cert.raw.len == input.len);
         x509.verifyHostName(cert, "example.com") catch {};
         x509.verify(cert, cert, 0) catch {};
+        // The certificate as its own issuer, and below itself, so that its
+        // name constraints, if any, are applied to its own names.
+        x509.checkPath(&.{ cert, cert }) catch {};
+        x509.checkPath(&.{ cert, cert, cert }) catch {};
         var names = cert.dnsNames();
         while (names.next()) |_| {}
     } else |_| {}

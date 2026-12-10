@@ -46,7 +46,12 @@ OpenSSL, and new code is held to the same. Vectors live in `tests/vectors/`,
 with a README there saying where each set came from, how it was trimmed and
 how to reproduce it, and an entry in `REUSE.toml` for its licence. Where the
 vectors themselves would be large, check a digest of the expected output
-instead, as `tests/slh_dsa.zig` does.
+instead, as `tests/slh_dsa.zig` does. Where what is checked is a decision
+rather than a computation — whether a certificate path is valid, say — the
+independent implementation's verdict is the vector: `tests/vectors/x509/path/
+make.sh` issues the paths and records what `openssl verify` said of each, and
+the test requires the same answer for the same reason, listing by name the
+few cases where this library is deliberately stricter.
 
 **A mutation check.** Before trusting a new test, break the code it covers
 and see the test fail.

@@ -339,3 +339,77 @@ test "addCertificate and the file loader" {
     try x509.verifyWithBundle(bundle, try x509.parse(derOf(&lbuf, pem("mldsa-by-mldsa"))), now);
     try x509.verifyWithBundle(bundle, try x509.parse(derOf(&lbuf, pem("mldsa-by-p256"))), now);
 }
+
+const paths = @import("vectors/x509/path/cases.zig");
+
+/// The certificates of a PEM file, in order, decoded into `buf`.
+fn certsOf(buf: []u8, out: []x509.Certificate, text: []const u8) ![]x509.Certificate {
+    const begin = "-----BEGIN CERTIFICATE-----";
+    const end = "-----END CERTIFICATE-----";
+    const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    var n: usize = 0;
+    var used: usize = 0;
+    var at: usize = 0;
+    while (std.mem.findPos(u8, text, at, begin)) |b| {
+        const e = std.mem.findPos(u8, text, b, end).?;
+        const len = try decoder.decode(buf[used..], text[b + begin.len .. e]);
+        out[n] = try x509.parse(buf[used..][0..len]);
+        used += len;
+        n += 1;
+        at = e + end.len;
+    }
+    return out[0..n];
+}
+
+test "checkPath agrees with OpenSSL on every path in vectors/x509/path" {
+    // Where this module refuses what OpenSSL takes, and why.
+    const stricter = .{
+        // A wildcard that stands for a name the CA excluded: OpenSSL
+        // compares the name as written, and `*.example.com` is not
+        // `foo.example.com`.
+        .{ "nc-dns-wildcard-over-excluded", error.CertificateNameNotPermitted },
+        // An email constraint, which this module cannot check, and so
+        // does not pass.
+        .{ "nc-email", error.CertificateNameConstraintUnsupported },
+    };
+    var buf: [8192]u8 = undefined;
+    var certs: [4]x509.Certificate = undefined;
+    var checked: usize = 0;
+    inline for (paths.cases) |case| {
+        const path = try certsOf(&buf, &certs, @embedFile("vectors/x509/path/" ++ case.name ++ ".pem"));
+        for (path[0 .. path.len - 1], path[1..]) |subject, issuer| try x509.verify(subject, issuer, now);
+        const got = x509.checkPath(path);
+        const want: ?anyerror = comptime for (stricter) |s| {
+            if (std.mem.eql(u8, s[0], case.name)) break s[1];
+        } else null;
+        if (want) |err| {
+            // Still a difference: OpenSSL takes it.
+            try testing.expectEqual(@as(?[]const u8, null), case.openssl);
+            try testing.expectError(err, got);
+        } else if (case.openssl) |reason| {
+            // The same failure, for the same reason.
+            const Reason = struct { []const u8, []const anyerror };
+            const same = for ([_]Reason{
+                .{ "invalid CA certificate", &.{ error.CertificateIssuerNotCa, error.CertificateIssuerKeyUsageInvalid } },
+                .{ "path length constraint exceeded", &.{error.CertificatePathTooLong} },
+                .{ "unhandled critical extension", &.{error.CertificateHasUnhandledCriticalExtension} },
+                .{ "permitted subtree violation", &.{error.CertificateNameNotPermitted} },
+                .{ "excluded subtree violation", &.{error.CertificateNameNotPermitted} },
+            }) |r| {
+                if (std.mem.eql(u8, r[0], reason)) {
+                    const err = if (got) |_| break false else |e| e;
+                    break std.mem.findScalar(anyerror, r[1], err) != null;
+                }
+            } else false;
+            if (!same) {
+                std.debug.print("{s}: OpenSSL said \"{s}\", checkPath {any}\n", .{ case.name, reason, got });
+                return error.TestUnexpectedResult;
+            }
+        } else got catch |err| {
+            std.debug.print("{s}: OpenSSL verified it, checkPath said {t}\n", .{ case.name, err });
+            return err;
+        };
+        checked += 1;
+    }
+    try testing.expectEqual(paths.cases.len, checked);
+}
